@@ -1,0 +1,160 @@
+# Security
+
+`egressd` is intended for controlled egress. It should not be exposed as an
+unauthenticated public proxy.
+
+## Listener Exposure
+
+Default listeners:
+
+```yaml
+socks:
+  listen: "127.0.0.1:1080"
+
+admin:
+  listen: "127.0.0.1:18080"
+
+tunnel:
+  listen: "0.0.0.0:8443"
+```
+
+Recommended exposure:
+
+- keep SOCKS local unless there is a clear access-control boundary;
+- keep admin local or behind an authenticated management plane;
+- expose the tunnel listener only as needed for GitHub Actions runners.
+
+The admin API has no built-in authentication.
+
+## Public SOCKS Protection
+
+Public SOCKS bind requires:
+
+```yaml
+socks:
+  listen: "0.0.0.0:1080"
+  allow_public_bind: true
+  username: "user"
+  password: "strong-password"
+```
+
+Public SOCKS without auth requires an additional explicit flag:
+
+```yaml
+socks:
+  listen: "0.0.0.0:1080"
+  allow_public_bind: true
+  allow_unauthenticated_public_bind: true
+```
+
+Use unauthenticated public SOCKS only in isolated test networks.
+
+## Destination Policy
+
+Default policy denies private, loopback, and link-local destinations.
+
+TCP ports use:
+
+```yaml
+limits:
+  allow_ports: [80, 443, 5222, 5223, 853]
+```
+
+UDP ports use:
+
+```yaml
+limits:
+  udp_allow_ports: [53, 123, 443]
+```
+
+An empty TCP allowlist allows all TCP ports. An empty UDP allowlist denies UDP.
+
+Address checks use Go `netip` classification:
+
+- loopback;
+- private;
+- link-local unicast.
+
+## DNS Handling
+
+Domain names are resolved on the runner, not on the server. This keeps DNS
+policy aligned with the actual egress environment.
+
+For domain targets:
+
+1. runner resolves the domain;
+2. all returned IPs are policy-checked;
+3. a checked IP is selected;
+4. dial uses the checked IP literal.
+
+The code avoids a check-then-dial pattern where policy resolves one address and
+`net.Dial(domain:port)` performs a second DNS lookup.
+
+## Token Model
+
+Runner tokens are hashed in memory and compared in constant time.
+
+Initial runner token:
+
+- generated before dispatch;
+- expires after `runner.token_ttl`;
+- accepted once;
+- invalidated after successful `HELLO`.
+
+Session token:
+
+- returned in `HELLO_OK`;
+- used for reconnects;
+- tied to the same runner record;
+- expires after expected lifetime plus reconnect grace.
+
+`DEAD`, `EXPIRED`, and `REVOKED` runners cannot reconnect.
+
+## GitHub Workflow Inputs
+
+The dispatch workflow receives a one-time runner token as an input. Workflow
+inputs can appear in metadata or logs if the workflow prints them.
+
+Operational rules:
+
+- do not echo the runner token;
+- avoid `set -x` around runner startup;
+- keep token TTL short;
+- revoke unexpected runner IDs.
+
+## Logging
+
+The logger redacts values whose field key contains:
+
+```text
+token
+secret
+authorization
+password
+```
+
+Avoid placing secrets inside generic fields such as `message`.
+
+## Backpressure
+
+Backpressure limits are part of the security model. Slow clients and broken
+tunnels should not create unbounded memory growth.
+
+Bounded resources:
+
+- tunnel outbound frame queue;
+- per-stream server-to-client TCP buffer;
+- runner stream queue;
+- per-UDP-association response buffer;
+- runner UDP queue.
+
+On overflow, `egressd` closes the affected stream, association, or tunnel.
+
+## Operational Checklist
+
+- Keep SOCKS and admin on localhost unless externally protected.
+- Use SOCKS auth for any non-local SOCKS bind.
+- Keep destination policy restrictive.
+- Prefer pinned workflow refs in strict deployments.
+- Keep runner token TTL short.
+- Monitor `runner_lost`, `github_api_error`, and `repo_unhealthy`.

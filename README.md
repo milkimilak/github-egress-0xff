@@ -1,39 +1,206 @@
 # github-egress
 
-`github-egress` is an experimental GitHub Actions based egress relay.
+`github-egress` provides a local SOCKS5 egress endpoint backed by ephemeral
+GitHub Actions runners.
 
-It connects a target node, such as a VPS or VPN gateway, to ephemeral GitHub-hosted runners using reverse tunnels. Selected outbound traffic can then leave through the runner network instead of leaving directly from the original server.
+The `egressd` daemon runs on a target host, accepts reverse tunnels from
+GitHub-hosted runners, and proxies selected TCP and UDP traffic through those
+runners.
 
 ```text
-target node / VPS / VPN gateway
-        ⇄ reverse tunnel
-GitHub-hosted runner
-        ⇄ Internet
+application / service / VPN gateway
+        |
+        | SOCKS5
+        v
+127.0.0.1:1080
+        |
+        v
+egressd server
+        |
+        | reverse WebSocket tunnel
+        v
+GitHub Actions runner
+        |
+        v
+Internet
 ```
 
-The project is built around the fact that GitHub-hosted runners are temporary. A runner has a limited lifetime, so the system should not depend on a single long-lived process. Instead, it tries to keep the egress path alive by preparing a replacement runner before the current one exits, switching traffic to the new tunnel when possible, and reconnecting after unexpected disconnects.
+## Features
 
-## What it does
+- One binary with two modes: `server` and `runner`.
+- SOCKS5 `CONNECT` for TCP traffic.
+- SOCKS5 `UDP ASSOCIATE` for UDP datagrams.
+- Reverse WebSocket tunnel from runner to server.
+- Runner heartbeat, reconnect, draining, expiry, and replacement dispatch.
+- GitHub Actions `workflow_dispatch` integration.
+- Repository/workflow preflight checks before dispatch.
+- Local admin/status API.
+- Safe defaults: localhost SOCKS, destination policy, bounded buffers, token
+  redaction, and no accidental public unauthenticated proxy.
 
-* starts an outbound tunnel from a GitHub Actions runner to a target node
-* uses the runner as a temporary egress point for selected traffic
-* keeps the target node reachable without exposing it as the final outbound address
-* detects runner shutdowns and tunnel drops
-* starts a replacement runner before the current one reaches its lifetime limit
-* attempts to restore the egress path after interruptions
-* supports controlled experiments with exit IP changes, routing behavior, and tunnel handoff
+## Typical Use
 
-## Example use cases
+`egressd` is useful when a host should send selected outbound connections through
+a short-lived GitHub Actions runner instead of using its own direct egress path.
 
-* changing the observed outbound address of a test VPN gateway
-* routing selected service traffic through an ephemeral CI runner
-* testing how external services react to GitHub-hosted runner egress
-* building temporary egress paths for integration tests
-* validating reconnect and failover behavior for reverse tunnels
-* comparing direct server egress vs CI-runner egress
+Common uses:
 
-## Non-goals
+- integration tests that need GitHub-hosted runner egress;
+- controlled comparison of direct egress versus CI-runner egress;
+- temporary network diagnostics through a runner region/provider;
+- selective application or gateway traffic through a bounded reverse tunnel.
 
-This project is not an open proxy, public VPN, CDN, spam relay, scanner, DDoS tool, or production anonymity service.
+This is not a general-purpose public proxy or anonymity service.
 
-It is intended for controlled, authenticated, rate-limited use where the traffic is explicitly selected and the tunnel exists only for bounded experiments or development workflows.
+## Build
+
+```sh
+cd egressd
+go test ./...
+go build -o egressd .
+```
+
+On Windows, build with `go build -o egressd.exe .` and replace `./egressd` with
+`.\egressd.exe` in commands.
+
+## Quick Local Run
+
+Create `egressd.yaml` in the repository root:
+
+```yaml
+server:
+  id: "srv-local"
+  public_url: "ws://127.0.0.1:8443/runner"
+
+socks:
+  listen: "127.0.0.1:1080"
+
+tunnel:
+  listen: "127.0.0.1:8443"
+  token: "local-dev-token"
+  transport: "websocket"
+
+runner:
+  min_ready_runners: 0
+
+github:
+  enabled: false
+
+limits:
+  deny_private_ips: false
+  deny_loopback_ips: false
+  deny_link_local_ips: false
+  allow_ports: []
+  udp_allow_ports: [53, 123, 443]
+```
+
+Terminal 1:
+
+```sh
+cd egressd
+./egressd server --config ../egressd.yaml
+```
+
+Terminal 2:
+
+```sh
+cd egressd
+./egressd runner \
+  --target ws://127.0.0.1:8443/runner \
+  --token local-dev-token \
+  --runner-id r-local \
+  --server-id srv-local \
+  --generation 1
+```
+
+Test TCP through SOCKS:
+
+```sh
+curl --socks5 127.0.0.1:1080 https://ifconfig.me
+```
+
+## Running With GitHub Actions
+
+In GitHub-backed mode, `egressd server` validates the configured repository and
+workflow, creates a one-time runner token, and calls GitHub's workflow dispatch
+API. The workflow starts `egressd runner`, which connects back to the server.
+
+Minimal server command:
+
+```sh
+export GITHUB_PAT=ghp_xxx
+./egressd server --config ./egressd.yaml
+```
+
+See [docs/github-actions.md](docs/github-actions.md) for workflow requirements,
+preflight behavior, token handling, and dispatch backoff.
+
+## Admin Commands
+
+The admin API listens on `127.0.0.1:18080` by default.
+
+```sh
+./egressd status
+./egressd runners
+./egressd spawn
+./egressd drain r_xxx
+./egressd revoke r_xxx
+```
+
+Example status response:
+
+```json
+{
+  "server_id": "srv-main",
+  "socks_listen": "127.0.0.1:1080",
+  "repo_health": "ok",
+  "ready_runners": 1,
+  "draining_runners": 0,
+  "connecting_runners": 0,
+  "active_streams": 3,
+  "active_udp_associations": 1,
+  "active_udp_flows": 2,
+  "lost_runners": 0,
+  "last_error": ""
+}
+```
+
+## Repository Layout
+
+```text
+.
+|-- README.md
+|-- docs/
+`-- egressd/
+    |-- main.go          # CLI entry point
+    |-- config.go        # config defaults and validation
+    |-- server.go        # server listeners, lifecycle, admin API
+    |-- socks.go         # SOCKS5 TCP and UDP handling
+    |-- registry.go      # runner state and selection
+    |-- protocol.go      # tunnel frame protocol
+    |-- tunnel.go        # WebSocket transport wrapper
+    |-- stream.go        # server-side TCP streams
+    |-- runner.go        # runner session and TCP forwarding
+    |-- udp.go           # server-side UDP association relay
+    |-- runner_udp.go    # runner-side UDP forwarding
+    |-- security.go      # destination policy
+    |-- github.go        # GitHub REST integration
+    |-- log.go           # structured logging
+    `-- egressd_test.go  # tests and local smoke scenarios
+```
+
+## Documentation
+
+- [Documentation index](docs/README.md)
+- [Architecture](docs/architecture.md)
+- [Configuration](docs/configuration.md)
+- [Operations](docs/operations.md)
+- [Protocol](docs/protocol.md)
+- [GitHub Actions](docs/github-actions.md)
+- [Security](docs/security.md)
+- [Testing](docs/testing.md)
+- [Limitations](docs/limitations.md)
+
+## License
+
+See [LICENSE](LICENSE).
