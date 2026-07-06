@@ -38,7 +38,7 @@ SOCKS behavior:
 - malformed handshake handling;
 - unsupported command reply;
 - fast failure when no runner exists;
-- UDP associate fast failure when no UDP-capable runner exists;
+- UDP associate fast failure when no suitable UDP runner exists;
 - public unauthenticated SOCKS config rejection.
 
 Protocol behavior:

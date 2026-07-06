@@ -55,7 +55,7 @@ github:
   workflow_path: ".github/workflows/egress-runner.yml"
   ref: "main"
   token_env: "GITHUB_PAT"
-  strict_repo_check: true
+  strict_repo_check: false
   expected_head_sha: ""
   allow_degraded_start: false
   dispatch_cooldown: "60s"
@@ -109,15 +109,18 @@ admin:
 : SOCKS5 listen address. Default is `127.0.0.1:1080`.
 
 `allow_public_bind`
-: Required when binding SOCKS to an unspecified/public address.
+: Required when binding SOCKS to an unspecified address such as `0.0.0.0`,
+  `[::]`, or `:1080`. The current validation does not classify a concrete
+  interface IP as public or private.
 
 `allow_unauthenticated_public_bind`
-: Required in addition to `allow_public_bind` when public SOCKS has no
-  username/password auth.
+: Required in addition to `allow_public_bind` when an unspecified SOCKS bind has
+  no username/password auth.
 
 `username`, `password`
 : Optional SOCKS5 username/password auth. If either is set, password auth is
-  required.
+  required by the SOCKS handshake. The unspecified-bind safety check treats auth
+  as configured only when both username and password are non-empty.
 
 ## `tunnel`
 
@@ -189,14 +192,19 @@ admin:
 : Environment variable containing the GitHub token.
 
 `strict_repo_check`
-: Enables strict startup checks and runner `run_id` validation.
+: Enables strict startup checks and runner `run_id` validation. With a branch
+  ref such as `main`, set `expected_head_sha`; otherwise preflight rejects the
+  config. Alternatively set `ref` to a commit SHA.
 
 `expected_head_sha`
 : Optional pinned commit SHA for strict deployments.
 
 `allow_degraded_start`
 : Allows listeners to start when repository preflight fails. Auto-dispatch stays
-  disabled until health recovers.
+  disabled after the failed preflight. When `strict_repo_check` is enabled, the
+  periodic repository health check can re-enable auto-dispatch after health
+  recovers; without strict mode, restart the server after fixing the repository
+  or token issue.
 
 `dispatch_cooldown`, `dispatch_backoff_max`
 : Dispatch throttling controls.
@@ -205,7 +213,11 @@ admin:
 : Limits used to avoid dispatch storms.
 
 `required_secrets`
-: Secret names that must exist in the repository. Secret values are never read.
+: Optional preflight policy for custom workflows. Standard `egressd` runner
+  dispatch does not require repository secrets: `runner_token` and `target_url`
+  are sent through `workflow_dispatch.inputs`. If names are listed here, the
+  server only checks that those repository secrets exist; it never reads their
+  values.
 
 ## `limits`
 

@@ -36,7 +36,7 @@ Internet
 - Repository/workflow preflight checks before dispatch.
 - Local admin/status API.
 - Safe defaults: localhost SOCKS, destination policy, bounded buffers, token
-  redaction, and no accidental public unauthenticated proxy.
+  redaction, and guardrails for unspecified unauthenticated SOCKS binds.
 
 ## Typical Use
 

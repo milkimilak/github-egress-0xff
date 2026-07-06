@@ -136,11 +136,25 @@ github:
   workflow_path: ".github/workflows/egress-runner.yml"
   ref: "main"
   token_env: "GITHUB_PAT"
-  strict_repo_check: true
+  strict_repo_check: false
   dispatch_cooldown: "60s"
   max_queued_runs: 2
   max_in_progress_runs: 2
 ```
+
+For strict deployments using a branch ref, pin the expected commit:
+
+```yaml
+github:
+  ref: "main"
+  strict_repo_check: true
+  expected_head_sha: "0123456789abcdef0123456789abcdef01234567"
+```
+
+Strict mode also accepts a commit SHA directly as `ref`. If `github.ref` is a
+SHA, the runner command must pass that same SHA as `--ref`; the branch-oriented
+workflow example below uses `${{ github.ref_name }}` and is intended for branch
+refs.
 
 ## Preflight
 
@@ -158,7 +172,7 @@ Preflight checks:
 - workflow file contains `workflow_dispatch`;
 - workflow sets `timeout-minutes` below 360;
 - workflow appears to run `egressd runner`;
-- required secrets exist when configured.
+- names listed in `github.required_secrets` exist, when that policy is used.
 
 Workflow content checks are conservative text checks. Runner identity is
 validated again during `HELLO`.
@@ -199,6 +213,11 @@ Rate-limit handling order:
 For `401` and `403`, auto-dispatch is disabled. Connected runners continue until
 normal lifecycle handling closes them.
 
+If startup preflight fails with `github.allow_degraded_start: true`,
+auto-dispatch remains disabled. Periodic health checks re-enable it only when
+`github.strict_repo_check` is enabled; otherwise restart the server after fixing
+the repository or token issue.
+
 ## Runner Token Handling
 
 For each dispatch, the server creates:
@@ -218,3 +237,11 @@ sensitive:
 - avoid verbose shell tracing;
 - keep `runner.token_ttl` short;
 - revoke unexpected runners through the admin API.
+
+The standard runner workflow does not require GitHub repository secrets.
+`runner_token` is not read from GitHub Secrets: the server generates it for each
+dispatch and sends it as `${{ inputs.runner_token }}`.
+
+`github.required_secrets` is only a preflight policy for custom workflows. If it
+is configured, the server checks that the listed repository secret names exist;
+it does not read their values and does not use them to start the runner.

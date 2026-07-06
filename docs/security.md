@@ -26,9 +26,9 @@ Recommended exposure:
 
 The admin API has no built-in authentication.
 
-## Public SOCKS Protection
+## SOCKS Bind Protection
 
-Public SOCKS bind requires:
+An unspecified SOCKS bind, such as `0.0.0.0:1080`, requires:
 
 ```yaml
 socks:
@@ -38,7 +38,7 @@ socks:
   password: "strong-password"
 ```
 
-Public SOCKS without auth requires an additional explicit flag:
+An unspecified SOCKS bind without auth requires an additional explicit flag:
 
 ```yaml
 socks:
@@ -47,7 +47,9 @@ socks:
   allow_unauthenticated_public_bind: true
 ```
 
-Use unauthenticated public SOCKS only in isolated test networks.
+Use unauthenticated non-local SOCKS only in isolated test networks. Config
+validation guards unspecified binds; it does not classify a concrete interface
+IP as public or private.
 
 ## Destination Policy
 
@@ -115,6 +117,13 @@ Session token:
 The dispatch workflow receives a one-time runner token as an input. Workflow
 inputs can appear in metadata or logs if the workflow prints them.
 
+The standard runner workflow does not require GitHub repository secrets. The
+runner token is not sourced from GitHub Secrets; it is delivered as
+`workflow_dispatch.inputs.runner_token`.
+
+`github.required_secrets` only checks that configured repository secret names
+exist for custom workflows. It is not part of the default token delivery path.
+
 Operational rules:
 
 - do not echo the runner token;
@@ -153,7 +162,8 @@ On overflow, `egressd` closes the affected stream, association, or tunnel.
 ## Operational Checklist
 
 - Keep SOCKS and admin on localhost unless externally protected.
-- Use SOCKS auth for any non-local SOCKS bind.
+- Use SOCKS auth for any non-local SOCKS bind, including concrete public
+  interface addresses.
 - Keep destination policy restrictive.
 - Prefer pinned workflow refs in strict deployments.
 - Keep runner token TTL short.

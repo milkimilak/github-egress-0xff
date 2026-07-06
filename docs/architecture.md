@@ -75,7 +75,8 @@ If preflight fails:
 
 - with `github.allow_degraded_start: false`, startup returns an error;
 - with `github.allow_degraded_start: true`, listeners start but auto-dispatch is
-  disabled until repository health recovers.
+  disabled after the failed preflight. Periodic recovery is performed only when
+  `github.strict_repo_check` is enabled.
 
 ## Runner Handshake
 
@@ -109,6 +110,10 @@ DEAD
 EXPIRED
 REVOKED
 ```
+
+`RECONNECTED` exists as a state label, but the accepted reconnect path stores the
+record as `READY` or `DRAINING` based on age. Reconnect is still exposed through
+logs and by keeping the same runner record.
 
 Selection uses only eligible runners:
 
