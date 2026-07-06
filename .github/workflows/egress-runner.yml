@@ -1,0 +1,71 @@
+name: egress-runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      generation:
+        type: string
+        required: true
+      reason:
+        type: string
+        required: true
+      server_id:
+        type: string
+        required: true
+      runner_id:
+        type: string
+        required: true
+      runner_token:
+        type: string
+        required: true
+      target_url:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  egress-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: egressd/go.mod
+          cache-dependency-path: egressd/go.sum
+
+      - name: Build egressd
+        run: |
+          cd egressd
+          go build -trimpath -o egressd .
+
+      - name: Run egressd runner
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RUNNER_TOKEN: ${{ inputs.runner_token }}
+          RUNNER_ID: ${{ inputs.runner_id }}
+          GENERATION: ${{ inputs.generation }}
+          SERVER_ID: ${{ inputs.server_id }}
+        run: |
+          ./egressd/egressd runner \
+            --target "$TARGET_URL" \
+            --token "$RUNNER_TOKEN" \
+            --runner-id "$RUNNER_ID" \
+            --generation "$GENERATION" \
+            --server-id "$SERVER_ID" \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF_NAME" \
+            --workflow "egress-runner.yml" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --job "$GITHUB_JOB" \
+            --expected-lifetime 355m \
+            --drain-before 15m \
+            --hard-stop-before 2m \
+            --heartbeat-interval 5s
