@@ -52,12 +52,12 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
 	fmt.Fprintln(os.Stderr, "  egressd server --config ./egressd.yaml")
-	fmt.Fprintln(os.Stderr, "  egressd runner --target ws://host:8443/runner --token xxx --runner-id r_xxx")
-	fmt.Fprintln(os.Stderr, "  egressd status [--addr http://127.0.0.1:18080]")
-	fmt.Fprintln(os.Stderr, "  egressd runners [--addr http://127.0.0.1:18080]")
-	fmt.Fprintln(os.Stderr, "  egressd spawn [--addr http://127.0.0.1:18080]")
-	fmt.Fprintln(os.Stderr, "  egressd drain <runner_id> [--addr http://127.0.0.1:18080]")
-	fmt.Fprintln(os.Stderr, "  egressd revoke <runner_id> [--addr http://127.0.0.1:18080]")
+	fmt.Fprintln(os.Stderr, "  egressd runner --target wss://host/runner --token xxx --runner-id r_xxx")
+	fmt.Fprintln(os.Stderr, "  egressd status [--addr http://127.0.0.1:13579]")
+	fmt.Fprintln(os.Stderr, "  egressd runners [--addr http://127.0.0.1:13579]")
+	fmt.Fprintln(os.Stderr, "  egressd spawn [--addr http://127.0.0.1:13579]")
+	fmt.Fprintln(os.Stderr, "  egressd drain <runner_id> [--addr http://127.0.0.1:13579]")
+	fmt.Fprintln(os.Stderr, "  egressd revoke <runner_id> [--addr http://127.0.0.1:13579]")
 }
 
 func runServerCommand(ctx context.Context, args []string) error {
@@ -133,7 +133,7 @@ func runRunnerCommand(ctx context.Context, args []string) error {
 
 func runAdminCommand(ctx context.Context, command string, args []string) error {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
-	addr := fs.String("addr", "http://127.0.0.1:18080", "admin base URL")
+	addr := fs.String("addr", "http://127.0.0.1:13579", "admin base URL")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

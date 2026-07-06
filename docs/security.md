@@ -12,7 +12,7 @@ socks:
   listen: "127.0.0.1:1080"
 
 admin:
-  listen: "127.0.0.1:18080"
+  listen: "127.0.0.1:13579"
 
 tunnel:
   listen: "0.0.0.0:8443"

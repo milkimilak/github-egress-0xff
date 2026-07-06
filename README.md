@@ -137,7 +137,7 @@ preflight behavior, token handling, and dispatch backoff.
 
 ## Admin Commands
 
-The admin API listens on `127.0.0.1:18080` by default.
+The admin API listens on `127.0.0.1:13579` by default.
 
 ```sh
 ./egressd status

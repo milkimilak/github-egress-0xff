@@ -164,7 +164,7 @@ func DefaultConfig() Config {
 			HeartbeatTimeout:    Duration{30 * time.Second},
 			ReconnectGrace:      Duration{90 * time.Second},
 			ConnectDeadline:     Duration{5 * time.Minute},
-			MaxReadyRunners:     2,
+			MaxReadyRunners:     3,
 			MinReadyRunners:     1,
 			MaxStreamsPerRunner: 256,
 		},
@@ -173,8 +173,8 @@ func DefaultConfig() Config {
 			WorkflowPath:       ".github/workflows/egress-runner.yml",
 			DispatchCooldown:   Duration{60 * time.Second},
 			DispatchBackoffMax: Duration{10 * time.Minute},
-			MaxQueuedRuns:      2,
-			MaxInProgressRuns:  2,
+			MaxQueuedRuns:      3,
+			MaxInProgressRuns:  3,
 		},
 		Limits: LimitsConfig{
 			DenyPrivateIPs:          true,
@@ -199,7 +199,7 @@ func DefaultConfig() Config {
 			Level: "info",
 		},
 		Admin: AdminConfig{
-			Listen: "127.0.0.1:18080",
+			Listen: "127.0.0.1:13579",
 		},
 	}
 }

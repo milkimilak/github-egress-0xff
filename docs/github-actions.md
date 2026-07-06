@@ -138,8 +138,8 @@ github:
   token_env: "GITHUB_PAT"
   strict_repo_check: false
   dispatch_cooldown: "60s"
-  max_queued_runs: 2
-  max_in_progress_runs: 2
+  max_queued_runs: 3
+  max_in_progress_runs: 3
 ```
 
 For strict deployments using a branch ref, pin the expected commit:

@@ -42,7 +42,7 @@ runner:
   heartbeat_timeout: "30s"
   reconnect_grace: "90s"
   connect_deadline: "5m"
-  max_ready_runners: 2
+  max_ready_runners: 3
   min_ready_runners: 1
   max_streams_per_runner: 256
   emergency_use_draining: false
@@ -60,8 +60,8 @@ github:
   allow_degraded_start: false
   dispatch_cooldown: "60s"
   dispatch_backoff_max: "10m"
-  max_queued_runs: 2
-  max_in_progress_runs: 2
+  max_queued_runs: 3
+  max_in_progress_runs: 3
   required_secrets: []
 
 limits:
@@ -88,7 +88,7 @@ logging:
   json: false
 
 admin:
-  listen: "127.0.0.1:18080"
+  listen: "127.0.0.1:13579"
 ```
 
 ## `server`

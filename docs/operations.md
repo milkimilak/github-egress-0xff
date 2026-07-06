@@ -95,7 +95,7 @@ UDP forwarding is datagram relay. It does not provide reliability or ordering.
 Default admin address:
 
 ```text
-127.0.0.1:18080
+127.0.0.1:13579
 ```
 
 Commands:
@@ -111,7 +111,7 @@ Commands:
 Use a custom admin address:
 
 ```sh
-./egressd status --addr http://127.0.0.1:18081
+./egressd status --addr http://127.0.0.1:13580
 ```
 
 Endpoints:

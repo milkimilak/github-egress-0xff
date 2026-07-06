@@ -492,7 +492,7 @@ func TestNoRunnerAvailableFastFailure(t *testing.T) {
 	waitTCP(t, cfg.Socks.Listen)
 
 	start := time.Now()
-	rep, err := socksConnectRaw(cfg.Socks.Listen, "127.0.0.1", 18080)
+	rep, err := socksConnectRaw(cfg.Socks.Listen, "127.0.0.1", 13579)
 	if err != nil {
 		t.Fatal(err)
 	}
