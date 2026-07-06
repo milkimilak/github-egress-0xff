@@ -131,7 +131,14 @@ func (c *RunnerClient) runSession(ctx context.Context, startedAt time.Time) (boo
 		DrainAfterSec:       int64((c.ExpectedLifetime - c.DrainBefore).Seconds()),
 		Version:             version,
 		ProtocolVersion:     protocolVersion,
-		Features:            []string{"tcp-connect", "heartbeat", "drain"},
+		Features: []string{
+			featureTCPConnect,
+			featureHeartbeat,
+			featureDrain,
+			featureUDPAssociate,
+			featureUDPData,
+			featureUDPFragNone,
+		},
 	}
 	if err := tunnel.WriteJSONFrame(FrameHELLO, 0, hello); err != nil {
 		_ = tunnel.Close()
@@ -209,6 +216,7 @@ type RunnerSession struct {
 
 	mu       sync.Mutex
 	streams  map[uint32]*RunnerStream
+	udp      map[uint32]*RunnerUDPAssociation
 	draining atomic.Bool
 	closed   atomic.Bool
 }
@@ -218,6 +226,7 @@ func NewRunnerSession(client *RunnerClient, tunnel *TunnelConn) *RunnerSession {
 		client:  client,
 		tunnel:  tunnel,
 		streams: make(map[uint32]*RunnerStream),
+		udp:     make(map[uint32]*RunnerUDPAssociation),
 	}
 }
 
@@ -258,6 +267,39 @@ func (s *RunnerSession) readLoop(ctx context.Context) error {
 					reason = payload.Reason
 				}
 				stream.Close(reason, false)
+			}
+		case FrameUDPASSOC:
+			payload, err := decodeJSONFrame[UDPAssocPayload](frame)
+			if err != nil {
+				_ = s.tunnel.WriteJSONFrame(FrameUDPERROR, frame.StreamID, UDPErrorPayload{Type: "UDP_ERROR", Code: "bad_udp_assoc", Message: "invalid UDP_ASSOC payload"})
+				continue
+			}
+			if s.draining.Load() {
+				_ = s.tunnel.WriteJSONFrame(FrameUDPERROR, frame.StreamID, UDPErrorPayload{Type: "UDP_ERROR", Code: "draining", Message: "runner is draining"})
+				continue
+			}
+			assoc := NewRunnerUDPAssociation(s, frame.StreamID, payload)
+			s.AddUDPAssociation(frame.StreamID, assoc)
+			if err := s.tunnel.WriteJSONFrame(FrameUDPASSOCOK, frame.StreamID, UDPAssocOKPayload{Type: "UDP_ASSOC_OK"}); err != nil {
+				assoc.Close("udp_assoc_ok_send_failed", false)
+			}
+		case FrameUDPDATA:
+			assoc := s.GetUDPAssociation(frame.StreamID)
+			if assoc == nil {
+				continue
+			}
+			packet, err := decodeUDPDataPayload(frame.Payload)
+			if err != nil {
+				_ = s.tunnel.WriteJSONFrame(FrameUDPERROR, frame.StreamID, UDPErrorPayload{Type: "UDP_ERROR", Code: "bad_udp_data", Message: "invalid UDP_DATA payload"})
+				continue
+			}
+			if err := assoc.Enqueue(packet); err != nil {
+				assoc.Close("backpressure_overflow", true)
+			}
+		case FrameUDPCLOSE:
+			assoc := s.GetUDPAssociation(frame.StreamID)
+			if assoc != nil {
+				assoc.Close("server_closed", false)
 			}
 		case FrameDRAINING:
 			s.draining.Store(true)
@@ -379,6 +421,29 @@ func (s *RunnerSession) RemoveStream(streamID uint32) {
 	s.mu.Unlock()
 }
 
+func (s *RunnerSession) AddUDPAssociation(assocID uint32, assoc *RunnerUDPAssociation) {
+	var old *RunnerUDPAssociation
+	s.mu.Lock()
+	old = s.udp[assocID]
+	s.udp[assocID] = assoc
+	s.mu.Unlock()
+	if old != nil {
+		old.Close("superseded", false)
+	}
+}
+
+func (s *RunnerSession) GetUDPAssociation(assocID uint32) *RunnerUDPAssociation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.udp[assocID]
+}
+
+func (s *RunnerSession) RemoveUDPAssociation(assocID uint32) {
+	s.mu.Lock()
+	delete(s.udp, assocID)
+	s.mu.Unlock()
+}
+
 func (s *RunnerSession) CloseAll(reason string) {
 	if s.closed.Swap(true) {
 		return
@@ -388,10 +453,18 @@ func (s *RunnerSession) CloseAll(reason string) {
 	for _, stream := range s.streams {
 		streams = append(streams, stream)
 	}
+	udpAssocs := make([]*RunnerUDPAssociation, 0, len(s.udp))
+	for _, assoc := range s.udp {
+		udpAssocs = append(udpAssocs, assoc)
+	}
 	s.streams = make(map[uint32]*RunnerStream)
+	s.udp = make(map[uint32]*RunnerUDPAssociation)
 	s.mu.Unlock()
 	for _, stream := range streams {
 		stream.Close(reason, true)
+	}
+	for _, assoc := range udpAssocs {
+		assoc.Close(reason, true)
 	}
 	_ = s.tunnel.Close()
 }

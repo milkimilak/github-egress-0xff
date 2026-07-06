@@ -30,7 +30,8 @@ const (
 	FrameSTATS      FrameType = 12
 	FrameGOAWAY     FrameType = 13
 
-	// Reserved for SOCKS5 UDP ASSOCIATE in v2. v1 must ignore/reject them.
+	// SOCKS5 UDP ASSOCIATE frames. They share the frame header with TCP streams,
+	// but StreamID carries a UDP association id, not a TCP stream id.
 	FrameUDPASSOC   FrameType = 20
 	FrameUDPASSOCOK FrameType = 21
 	FrameUDPDATA    FrameType = 22
@@ -46,6 +47,17 @@ const (
 	FrameOPENERR = FrameTCPOPENERR
 	FrameDATA    = FrameTCPDATA
 	FrameCLOSE   = FrameTCPCLOSE
+)
+
+const (
+	featureTCPConnect   = "tcp-connect"
+	featureHeartbeat    = "heartbeat"
+	featureDrain        = "drain"
+	featureUDPAssociate = "udp-associate"
+	featureUDPData      = "udp-data"
+	// SOCKS FRAG reassembly is handled on the server side; tunnel UDP_DATA
+	// always carries complete UDP datagrams.
+	featureUDPFragNone = "udp-frag-none"
 )
 
 type Frame struct {
@@ -161,6 +173,27 @@ type OpenOKPayload struct {
 }
 
 type OpenErrPayload struct {
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+type UDPAssocPayload struct {
+	Type               string `json:"type"`
+	DenyPrivateIPs     bool   `json:"deny_private_ips"`
+	DenyLoopbackIPs    bool   `json:"deny_loopback_ips"`
+	DenyLinkLocalIPs   bool   `json:"deny_link_local_ips"`
+	AllowPorts         []int  `json:"allow_ports"`
+	IdleTimeoutSec     int64  `json:"idle_timeout_sec"`
+	FragmentTimeoutSec int64  `json:"fragment_timeout_sec"`
+	MaxDatagramSize    int    `json:"max_datagram_size"`
+}
+
+type UDPAssocOKPayload struct {
+	Type string `json:"type"`
+}
+
+type UDPErrorPayload struct {
 	Type    string `json:"type"`
 	Code    string `json:"code"`
 	Message string `json:"message"`

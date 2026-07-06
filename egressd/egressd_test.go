@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -437,6 +438,44 @@ func TestProtocolVersionRejected(t *testing.T) {
 	}
 }
 
+func TestUDPPolicyUsesSeparateAllowlist(t *testing.T) {
+	cfg := testConfig()
+	cfg.Limits.UDPAllowPorts = nil
+	if err := validateUDPDestination("127.0.0.1", 53, cfg.Limits); err == nil {
+		t.Fatalf("empty UDP allowlist should deny UDP")
+	}
+	cfg.Limits.UDPAllowPorts = []int{53}
+	if err := validateUDPDestination("127.0.0.1", 54, cfg.Limits); err == nil {
+		t.Fatalf("UDP port outside allowlist should be denied")
+	}
+	if err := validateUDPDestination("127.0.0.1", 53, cfg.Limits); err != nil {
+		t.Fatalf("expected UDP port 53 to be allowed: %v", err)
+	}
+}
+
+func TestUDPLoopbackBlockedByPolicy(t *testing.T) {
+	cfg := testConfig()
+	cfg.Limits.DenyLoopbackIPs = true
+	cfg.Limits.UDPAllowPorts = []int{53}
+	if err := validateUDPDestination("127.0.0.1", 53, cfg.Limits); err == nil {
+		t.Fatalf("loopback UDP destination should be denied")
+	}
+}
+
+func TestMalformedSocksUDPDatagramDoesNotPanic(t *testing.T) {
+	bad := [][]byte{
+		{0},
+		{1, 0, 0, socksATYPIPv4, 127, 0, 0, 1, 0, 53},
+		{0, 0, 0, 0xff},
+		{0, 0, 0, socksATYPDomain, 0, 0, 53},
+	}
+	for _, packet := range bad {
+		if _, err := parseSocksUDPDatagram(packet); err == nil {
+			t.Fatalf("expected malformed UDP packet to fail: %#v", packet)
+		}
+	}
+}
+
 func TestNoRunnerAvailableFastFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -462,6 +501,37 @@ func TestNoRunnerAvailableFastFailure(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("no-runner failure was too slow: %s", elapsed)
+	}
+}
+
+func TestUDPAssociateNoRunnerFastFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := testConfig()
+	ports := reservePorts(t, 3)
+	cfg.Socks.Listen = "127.0.0.1:" + ports[0]
+	cfg.Tunnel.Listen = "127.0.0.1:" + ports[1]
+	cfg.Admin.Listen = "127.0.0.1:" + ports[2]
+	srv, err := NewServer(cfg, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Run(ctx) }()
+	waitTCP(t, cfg.Socks.Listen)
+
+	start := time.Now()
+	tcpConn, _, rep, err := socksUDPAssociate(cfg.Socks.Listen)
+	if tcpConn != nil {
+		_ = tcpConn.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep != socksRepGeneral {
+		t.Fatalf("expected UDP ASSOCIATE general failure, got %#x", rep)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("no-runner UDP failure was too slow: %s", elapsed)
 	}
 }
 
@@ -493,6 +563,169 @@ func TestRunnerConnectedCurlThroughSocksLocalEgress(t *testing.T) {
 	if string(buf) != "ping" {
 		t.Fatalf("unexpected echo: %q", string(buf))
 	}
+}
+
+func TestUDPAssociateRoundTripThroughRunner(t *testing.T) {
+	targetAddr, closeTarget := startUDPEchoServer(t)
+	defer closeTarget()
+	cfg := testConfig()
+	cfg.Limits.UDPAllowPorts = []int{mustPort(t, targetAddr)}
+	ctx, cancel, cfg, _ := startServerForE2EConfig(t, cfg)
+	defer cancel()
+	runnerCtx, runnerCancel := context.WithCancel(ctx)
+	defer runnerCancel()
+	startRunnerForE2E(t, runnerCtx, cfg, "r-udp")
+	waitReady(t, cfg.Admin.Listen, 1)
+
+	tcpConn, relay, rep, err := socksUDPAssociate(cfg.Socks.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpConn.Close()
+	if rep != socksRepSuccess {
+		t.Fatalf("expected UDP associate success, got %#x", rep)
+	}
+	udpConn, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	request, err := buildSocksUDPDatagram(udpPacket{Host: "127.0.0.1", Port: mustPort(t, targetAddr), Data: []byte("udp-ping")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udpConn.WriteToUDP(request, relay); err != nil {
+		t.Fatal(err)
+	}
+	packet := readSocksUDPResponse(t, udpConn)
+	if string(packet.Data) != "udp-ping" {
+		t.Fatalf("unexpected UDP echo: %q", string(packet.Data))
+	}
+}
+
+func TestUDPFragmentReassembly(t *testing.T) {
+	targetAddr, closeTarget := startUDPEchoServer(t)
+	defer closeTarget()
+	cfg := testConfig()
+	cfg.Limits.UDPAllowPorts = []int{mustPort(t, targetAddr)}
+	ctx, cancel, cfg, _ := startServerForE2EConfig(t, cfg)
+	defer cancel()
+	runnerCtx, runnerCancel := context.WithCancel(ctx)
+	defer runnerCancel()
+	startRunnerForE2E(t, runnerCtx, cfg, "r-udp-frag")
+	waitReady(t, cfg.Admin.Listen, 1)
+
+	tcpConn, relay, rep, err := socksUDPAssociate(cfg.Socks.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpConn.Close()
+	if rep != socksRepSuccess {
+		t.Fatalf("expected UDP associate success, got %#x", rep)
+	}
+	udpConn, err := net.ListenUDP("udp", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	frag1 := buildSocksUDPFragment(t, 0x01, "127.0.0.1", mustPort(t, targetAddr), []byte("frag-"))
+	frag2 := buildSocksUDPFragment(t, 0x82, "127.0.0.1", mustPort(t, targetAddr), []byte("ok"))
+	if _, err := udpConn.WriteToUDP(frag1, relay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udpConn.WriteToUDP(frag2, relay); err != nil {
+		t.Fatal(err)
+	}
+	packet := readSocksUDPResponse(t, udpConn)
+	if string(packet.Data) != "frag-ok" {
+		t.Fatalf("unexpected reassembled UDP echo: %q", string(packet.Data))
+	}
+}
+
+func TestUDPAssociationPinsClientSource(t *testing.T) {
+	cfg := testConfig()
+	srv, err := NewServer(cfg, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, serverSide := net.Pipe()
+	defer client.Close()
+	defer serverSide.Close()
+	rec := &RunnerRecord{ID: "r-udp-source", State: RunnerREADY, StartedAt: time.Now(), LastHeartbeat: time.Now(), Active: map[uint32]*ServerStream{}, ActiveUDP: map[uint32]*UDPAssociation{}}
+	assoc, err := NewUDPAssociation(srv, rec, serverSide, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer assoc.Close("test", false)
+	addr1 := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 10000}
+	addr2 := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 10001}
+	if !assoc.acceptClient(addr1) {
+		t.Fatalf("first UDP source should be accepted")
+	}
+	if assoc.acceptClient(addr2) {
+		t.Fatalf("second UDP source should be rejected")
+	}
+}
+
+func TestUDPDrainingRunnerWithReplacementDoesNotReceiveAssociations(t *testing.T) {
+	cfg := testConfig()
+	ctx, cancel, cfg, srv := startServerForE2EConfig(t, cfg)
+	defer cancel()
+	runnerCtx1, runnerCancel1 := context.WithCancel(ctx)
+	defer runnerCancel1()
+	runnerCtx2, runnerCancel2 := context.WithCancel(ctx)
+	defer runnerCancel2()
+	startRunnerForE2E(t, runnerCtx1, cfg, "r-udp-drain-1")
+	startRunnerForE2E(t, runnerCtx2, cfg, "r-udp-drain-2")
+	waitReady(t, cfg.Admin.Listen, 2)
+	rec1 := srv.registry.Get("r-udp-drain-1")
+	rec2 := srv.registry.Get("r-udp-drain-2")
+	if rec1 == nil || rec2 == nil {
+		t.Fatalf("expected both runners in registry")
+	}
+	srv.registry.MarkDraining(rec1, "test")
+
+	tcpConn, _, rep, err := socksUDPAssociate(cfg.Socks.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpConn.Close()
+	if rep != socksRepSuccess {
+		t.Fatalf("expected UDP associate success, got %#x", rep)
+	}
+	waitUntil(t, time.Second, func() bool {
+		rec1.mu.Lock()
+		active1 := len(rec1.ActiveUDP)
+		rec1.mu.Unlock()
+		rec2.mu.Lock()
+		active2 := len(rec2.ActiveUDP)
+		rec2.mu.Unlock()
+		return active1 == 0 && active2 == 1
+	})
+}
+
+func TestRunnerDeathClosesUDPAssociations(t *testing.T) {
+	cfg := testConfig()
+	ctx, cancel, cfg, srv := startServerForE2EConfig(t, cfg)
+	defer cancel()
+	runnerCtx, runnerCancel := context.WithCancel(ctx)
+	startRunnerForE2E(t, runnerCtx, cfg, "r-udp-dies")
+	waitReady(t, cfg.Admin.Listen, 1)
+	tcpConn, _, rep, err := socksUDPAssociate(cfg.Socks.Listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpConn.Close()
+	if rep != socksRepSuccess {
+		t.Fatalf("expected UDP associate success, got %#x", rep)
+	}
+	waitUntil(t, time.Second, func() bool {
+		return srv.registry.ActiveUDPAssociationCount() == 1
+	})
+	runnerCancel()
+	waitUntil(t, 2*time.Second, func() bool {
+		return srv.registry.ActiveUDPAssociationCount() == 0
+	})
 }
 
 func TestGracefulShutdownStopsAcceptingNewSocks(t *testing.T) {
@@ -594,8 +827,12 @@ func TestDrainingRunnerWithReplacementDoesNotReceiveNewStreams(t *testing.T) {
 
 func startServerForE2E(t *testing.T) (context.Context, context.CancelFunc, Config, *Server) {
 	t.Helper()
+	return startServerForE2EConfig(t, testConfig())
+}
+
+func startServerForE2EConfig(t *testing.T, cfg Config) (context.Context, context.CancelFunc, Config, *Server) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	cfg := testConfig()
 	ports := reservePorts(t, 3)
 	cfg.Socks.Listen = "127.0.0.1:" + ports[0]
 	cfg.Tunnel.Listen = "127.0.0.1:" + ports[1]
@@ -740,6 +977,85 @@ func socksConnectConn(socksAddr, host string, port int) (net.Conn, byte, error) 
 	return conn, reply[1], nil
 }
 
+func socksUDPAssociate(socksAddr string) (net.Conn, *net.UDPAddr, byte, error) {
+	conn, err := net.DialTimeout("tcp", socksAddr, time.Second)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, err
+	}
+	method := make([]byte, 2)
+	if _, err := io.ReadFull(conn, method); err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, err
+	}
+	req := []byte{0x05, socksCmdUDPAssociate, 0x00, socksATYPIPv4, 0, 0, 0, 0, 0, 0}
+	if _, err := conn.Write(req); err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, err
+	}
+	header := make([]byte, 4)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, err
+	}
+	if header[1] != socksRepSuccess {
+		_ = conn.Close()
+		return nil, nil, header[1], nil
+	}
+	host, port, _, err := readSocksReplyAddress(conn, header[3])
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, err
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+	}
+	addr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, err
+	}
+	return conn, addr, header[1], nil
+}
+
+func readSocksReplyAddress(conn net.Conn, atyp byte) (string, int, []byte, error) {
+	var host string
+	switch atyp {
+	case socksATYPIPv4:
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return "", 0, nil, err
+		}
+		host = net.IP(buf).String()
+	case socksATYPIPv6:
+		buf := make([]byte, 16)
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return "", 0, nil, err
+		}
+		host = net.IP(buf).String()
+	case socksATYPDomain:
+		size := make([]byte, 1)
+		if _, err := io.ReadFull(conn, size); err != nil {
+			return "", 0, nil, err
+		}
+		buf := make([]byte, int(size[0]))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			return "", 0, nil, err
+		}
+		host = string(buf)
+	default:
+		return "", 0, nil, fmt.Errorf("unsupported reply atyp %d", atyp)
+	}
+	portBytes := make([]byte, 2)
+	if _, err := io.ReadFull(conn, portBytes); err != nil {
+		return "", 0, nil, err
+	}
+	return host, int(binary.BigEndian.Uint16(portBytes)), nil, nil
+}
+
 func buildSocksConnectRequest(host string, port int) []byte {
 	req := []byte{0x05, 0x01, 0x00}
 	if ip := net.ParseIP(host); ip != nil {
@@ -756,6 +1072,30 @@ func buildSocksConnectRequest(host string, port int) []byte {
 	}
 	req = binary.BigEndian.AppendUint16(req, uint16(port))
 	return req
+}
+
+func buildSocksUDPFragment(t *testing.T, frag byte, host string, port int, data []byte) []byte {
+	t.Helper()
+	packet, err := appendAddressPayload([]byte{0, 0, frag}, host, port, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packet
+}
+
+func readSocksUDPResponse(t *testing.T, conn *net.UDPConn) udpSocksPacket {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 65535)
+	n, _, err := conn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packet, err := parseSocksUDPDatagram(buf[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return packet
 }
 
 func startEchoServer(t *testing.T) (string, func()) {
@@ -781,6 +1121,37 @@ func startEchoServer(t *testing.T) (string, func()) {
 		cancel()
 		_ = ctx
 		_ = ln.Close()
+	}
+}
+
+func startUDPEchoServer(t *testing.T) (string, func()) {
+	t.Helper()
+	addr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		buf := make([]byte, 65535)
+		for {
+			n, remote, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = conn.WriteToUDP(buf[:n], remote)
+		}
+	}()
+	return conn.LocalAddr().String(), func() {
+		_ = conn.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
 	}
 }
 

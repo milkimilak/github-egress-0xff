@@ -40,6 +40,15 @@ func validateDestination(host string, port int, limits LimitsConfig) error {
 	return nil
 }
 
+func validateUDPDestination(host string, port int, limits LimitsConfig) error {
+	if len(limits.UDPAllowPorts) == 0 {
+		return fmt.Errorf("udp destination ports are not configured")
+	}
+	udpLimits := limits
+	udpLimits.AllowPorts = limits.UDPAllowPorts
+	return validateDestination(host, port, udpLimits)
+}
+
 func validateAddr(addr netip.Addr, limits LimitsConfig) error {
 	if limits.DenyLoopbackIPs && addr.IsLoopback() {
 		return fmt.Errorf("loopback destination is denied")
@@ -103,6 +112,19 @@ func resolveDialAddress(ctx context.Context, host string, port int, limits Limit
 		return selected.String(), nil
 	}
 	return net.JoinHostPort(selected.String(), strconv.Itoa(port)), nil
+}
+
+func resolveUDPAddr(ctx context.Context, host string, port int, limits LimitsConfig) (*net.UDPAddr, error) {
+	if err := validateUDPDestination(host, port, limits); err != nil {
+		return nil, err
+	}
+	dialAddress, err := resolveDialAddress(ctx, host, port, limits)
+	if err != nil {
+		return nil, err
+	}
+	// dialAddress is already an IP literal produced by resolveDialAddress, so
+	// ResolveUDPAddr will not perform a second DNS lookup.
+	return net.ResolveUDPAddr("udp", dialAddress)
 }
 
 func hostPort(host string, port int) string {

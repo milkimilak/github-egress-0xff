@@ -103,18 +103,29 @@ type GitHubConfig struct {
 }
 
 type LimitsConfig struct {
-	DenyPrivateIPs    bool     `yaml:"deny_private_ips"`
-	DenyLoopbackIPs   bool     `yaml:"deny_loopback_ips"`
-	DenyLinkLocalIPs  bool     `yaml:"deny_link_local_ips"`
-	AllowPorts        []int    `yaml:"allow_ports"`
+	DenyPrivateIPs   bool  `yaml:"deny_private_ips"`
+	DenyLoopbackIPs  bool  `yaml:"deny_loopback_ips"`
+	DenyLinkLocalIPs bool  `yaml:"deny_link_local_ips"`
+	AllowPorts       []int `yaml:"allow_ports"`
+	// UDP uses an explicit allowlist separate from TCP. An empty list denies
+	// UDP by policy instead of silently inheriting broad TCP rules.
+	UDPAllowPorts     []int    `yaml:"udp_allow_ports"`
 	MaxConnPerClient  int      `yaml:"max_conn_per_client"`
 	MaxTotalStreams   int      `yaml:"max_total_streams"`
 	ConnectTimeout    Duration `yaml:"connect_timeout"`
 	IdleStreamTimeout Duration `yaml:"idle_stream_timeout"`
-	TCPKeepAlive      Duration `yaml:"tcp_keepalive"`
-	WaitRunnerTimeout Duration `yaml:"wait_runner_timeout"`
-	PerStreamBuffer   int      `yaml:"per_stream_buffer"`
-	PerRunnerBuffer   int      `yaml:"per_runner_buffer"`
+	// UDPIdleTimeout closes the whole UDP association after datagram inactivity;
+	// it is separate from TCP stream idle handling.
+	UDPIdleTimeout Duration `yaml:"udp_idle_timeout"`
+	// UDPFragmentTimeout applies only to server-side SOCKS FRAG reassembly.
+	UDPFragmentTimeout Duration `yaml:"udp_fragment_timeout"`
+	UDPMaxDatagramSize int      `yaml:"udp_max_datagram_size"`
+	// Bounds queued runner-to-client datagrams per association.
+	UDPPerAssociationBuffer int      `yaml:"udp_per_association_buffer"`
+	TCPKeepAlive            Duration `yaml:"tcp_keepalive"`
+	WaitRunnerTimeout       Duration `yaml:"wait_runner_timeout"`
+	PerStreamBuffer         int      `yaml:"per_stream_buffer"`
+	PerRunnerBuffer         int      `yaml:"per_runner_buffer"`
 }
 
 type LoggingConfig struct {
@@ -166,18 +177,23 @@ func DefaultConfig() Config {
 			MaxInProgressRuns:  2,
 		},
 		Limits: LimitsConfig{
-			DenyPrivateIPs:    true,
-			DenyLoopbackIPs:   true,
-			DenyLinkLocalIPs:  true,
-			AllowPorts:        []int{80, 443, 5222, 5223, 853},
-			MaxConnPerClient:  64,
-			MaxTotalStreams:   1024,
-			ConnectTimeout:    Duration{15 * time.Second},
-			IdleStreamTimeout: Duration{10 * time.Minute},
-			TCPKeepAlive:      Duration{30 * time.Second},
-			WaitRunnerTimeout: Duration{0},
-			PerStreamBuffer:   1 << 20,
-			PerRunnerBuffer:   32 << 20,
+			DenyPrivateIPs:          true,
+			DenyLoopbackIPs:         true,
+			DenyLinkLocalIPs:        true,
+			AllowPorts:              []int{80, 443, 5222, 5223, 853},
+			UDPAllowPorts:           []int{53, 123, 443},
+			MaxConnPerClient:        64,
+			MaxTotalStreams:         1024,
+			ConnectTimeout:          Duration{15 * time.Second},
+			IdleStreamTimeout:       Duration{10 * time.Minute},
+			UDPIdleTimeout:          Duration{2 * time.Minute},
+			UDPFragmentTimeout:      Duration{5 * time.Second},
+			UDPMaxDatagramSize:      65507,
+			UDPPerAssociationBuffer: 1 << 20,
+			TCPKeepAlive:            Duration{30 * time.Second},
+			WaitRunnerTimeout:       Duration{0},
+			PerStreamBuffer:         1 << 20,
+			PerRunnerBuffer:         32 << 20,
 		},
 		Logging: LoggingConfig{
 			Level: "info",
@@ -244,6 +260,12 @@ func (c Config) Validate() error {
 	}
 	if c.Limits.PerStreamBuffer <= 0 {
 		return fmt.Errorf("limits.per_stream_buffer must be positive")
+	}
+	if c.Limits.UDPMaxDatagramSize <= 0 {
+		return fmt.Errorf("limits.udp_max_datagram_size must be positive")
+	}
+	if c.Limits.UDPPerAssociationBuffer <= 0 {
+		return fmt.Errorf("limits.udp_per_association_buffer must be positive")
 	}
 	if c.GitHub.Enabled {
 		missing := []string{}

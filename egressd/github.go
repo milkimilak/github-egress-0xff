@@ -30,6 +30,9 @@ type GitHubClient struct {
 	lastError    string
 }
 
+// Keep this pinned to the current GitHub REST API version used by the official
+// examples. If GitHub advances the version, re-check workflow_dispatch response
+// status/body and rate-limit headers before changing it.
 const githubAPIVersion = "2026-03-10"
 
 type GitHubHTTPError struct {
@@ -102,7 +105,8 @@ func (g *GitHubClient) Preflight(ctx context.Context) error {
 	}
 	// This is a conservative text preflight, not a full YAML interpreter. It is
 	// meant to catch common unsafe/misconfigured workflows before dispatch; exact
-	// runner behavior is still validated again during HELLO.
+	// runner identity, repo/ref/workflow, version, and features are still
+	// validated again during HELLO.
 	if !strings.Contains(content, "workflow_dispatch") {
 		return fmt.Errorf("workflow does not contain workflow_dispatch")
 	}
@@ -273,6 +277,10 @@ func (g *GitHubClient) Dispatch(ctx context.Context, registry *RunnerRegistry, r
 			"target_url":   g.cfg.Server.PublicURL,
 		},
 	}
+	// workflow_dispatch inputs are intentionally tiny: GitHub limits top-level
+	// input properties to 25 and the payload to 65,535 characters. Inputs also
+	// surface in workflow metadata, so do not place long-lived secrets or bulky
+	// bootstrap data here.
 	data, _ := json.Marshal(body)
 	endpoint := fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/dispatches", pathEscape(g.cfg.GitHub.Owner), pathEscape(g.cfg.GitHub.Repo), pathEscape(g.cfg.GitHub.WorkflowID))
 	resp, err := g.request(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
@@ -284,10 +292,9 @@ func (g *GitHubClient) Dispatch(ctx context.Context, registry *RunnerRegistry, r
 		return err
 	}
 	defer resp.Body.Close()
-	// GitHub's workflow dispatch response has changed across API versions.
-	// Current docs for 2026-03-10 describe 200 with a run id; older clients
-	// commonly saw 204. Treat both as success so deployments do not break
-	// during an API-version migration.
+	// Current GitHub REST docs for 2026-03-10 return 200 with workflow_run_id
+	// and run URLs. Keep 204 as a legacy success for older deployments/proxies
+	// that still expose the historical no-content behavior.
 	if !isWorkflowDispatchSuccess(resp.StatusCode) {
 		httpErr := githubResponseError(resp)
 		g.setDispatchBackoff(httpErr)
@@ -333,8 +340,9 @@ func (g *GitHubClient) setDispatchBackoff(httpErr *GitHubHTTPError) {
 	defer g.mu.Unlock()
 	if httpErr != nil {
 		g.lastError = httpErr.Error()
-		// GitHub asks clients to prefer Retry-After, then X-RateLimit-Reset,
-		// then exponential backoff for secondary rate limits.
+		// GitHub's retry guidance is ordered: Retry-After first, then
+		// X-RateLimit-Reset when remaining is 0, then exponential backoff for
+		// secondary/abuse limits. Do not tight-loop dispatch when this path runs.
 		if httpErr.RetryAfter > 0 {
 			g.backoff = httpErr.RetryAfter
 			g.backoffUntil = time.Now().Add(g.backoff)

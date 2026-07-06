@@ -249,6 +249,49 @@ func (s *Server) runnerReadLoop(ctx context.Context, rec *RunnerRecord, conn *Tu
 				}
 				stream.Close(reason, false)
 			}
+		case FrameUDPASSOCOK:
+			assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
+			if assoc != nil {
+				assoc.OpenOK()
+			}
+		case FrameUDPERROR:
+			assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
+			if assoc != nil {
+				payload, err := decodeJSONFrame[UDPErrorPayload](frame)
+				if err != nil {
+					if !assoc.IsOpen() {
+						assoc.OpenErr("bad_udp_error", "invalid UDP_ERROR payload")
+					}
+				} else {
+					if assoc.IsOpen() {
+						// After UDP_ASSOC_OK, UDP_ERROR is flow/datagram-level
+						// diagnostics. Keep the association alive; one failed
+						// DNS lookup or send should not drop unrelated UDP flows.
+						s.log.Warn("udp_error", "association_id", frame.StreamID, "runner_id", rec.ID, "code", payload.Code, "message", payload.Message)
+					} else {
+						assoc.OpenErr(payload.Code, payload.Message)
+					}
+				}
+			}
+		case FrameUDPDATA:
+			assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
+			if assoc == nil {
+				s.log.Debug("udp_data_unknown", "association_id", frame.StreamID, "runner_id", rec.ID)
+				continue
+			}
+			packet, err := decodeUDPDataPayload(frame.Payload)
+			if err != nil {
+				s.log.Debug("udp_data_bad", "association_id", frame.StreamID, "runner_id", rec.ID, "error", err)
+				continue
+			}
+			if err := assoc.EnqueueRemoteData(packet); err != nil {
+				s.log.Warn("udp_data_failed", "association_id", frame.StreamID, "runner_id", rec.ID, "error", err)
+			}
+		case FrameUDPCLOSE:
+			assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
+			if assoc != nil {
+				assoc.Close("runner_closed", false)
+			}
 		case FrameGOAWAY:
 			s.registry.MarkDraining(rec, "goaway")
 		default:
@@ -419,16 +462,18 @@ func (s *Server) serveAdmin(ctx context.Context) error {
 }
 
 type statusResponse struct {
-	ServerID          string `json:"server_id"`
-	SocksListen       string `json:"socks_listen"`
-	RepoHealth        string `json:"repo_health"`
-	ReadyRunners      int    `json:"ready_runners"`
-	DrainingRunners   int    `json:"draining_runners"`
-	ConnectingRunners int    `json:"connecting_runners"`
-	ActiveStreams     int    `json:"active_streams"`
-	LostRunners       int    `json:"lost_runners"`
-	LastDispatch      string `json:"last_dispatch,omitempty"`
-	LastError         string `json:"last_error"`
+	ServerID              string `json:"server_id"`
+	SocksListen           string `json:"socks_listen"`
+	RepoHealth            string `json:"repo_health"`
+	ReadyRunners          int    `json:"ready_runners"`
+	DrainingRunners       int    `json:"draining_runners"`
+	ConnectingRunners     int    `json:"connecting_runners"`
+	ActiveStreams         int    `json:"active_streams"`
+	ActiveUDPAssociations int    `json:"active_udp_associations"`
+	ActiveUDPFlows        int    `json:"active_udp_flows"`
+	LostRunners           int    `json:"lost_runners"`
+	LastDispatch          string `json:"last_dispatch,omitempty"`
+	LastError             string `json:"last_error"`
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -437,15 +482,17 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := statusResponse{
-		ServerID:          s.cfg.Server.ID,
-		SocksListen:       s.cfg.Socks.Listen,
-		RepoHealth:        s.repoHealth.Load().(string),
-		ReadyRunners:      s.registry.ReadyCount(),
-		DrainingRunners:   s.registry.DrainingCount(),
-		ConnectingRunners: s.registry.ConnectingCount(),
-		ActiveStreams:     s.registry.ActiveStreamCount(),
-		LostRunners:       s.registry.LostCount(),
-		LastError:         s.lastError.Load().(string),
+		ServerID:              s.cfg.Server.ID,
+		SocksListen:           s.cfg.Socks.Listen,
+		RepoHealth:            s.repoHealth.Load().(string),
+		ReadyRunners:          s.registry.ReadyCount(),
+		DrainingRunners:       s.registry.DrainingCount(),
+		ConnectingRunners:     s.registry.ConnectingCount(),
+		ActiveStreams:         s.registry.ActiveStreamCount(),
+		ActiveUDPAssociations: s.registry.ActiveUDPAssociationCount(),
+		ActiveUDPFlows:        s.registry.ActiveUDPFlowCount(),
+		LostRunners:           s.registry.LostCount(),
+		LastError:             s.lastError.Load().(string),
 	}
 	if s.github != nil {
 		if last := s.github.LastDispatch(); !last.IsZero() {

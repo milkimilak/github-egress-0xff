@@ -17,6 +17,7 @@ const (
 	socksAuthPassword       = 0x02
 	socksAuthNoAccept       = 0xff
 	socksCmdConnect         = 0x01
+	socksCmdUDPAssociate    = 0x03
 	socksATYPIPv4           = 0x01
 	socksATYPDomain         = 0x03
 	socksATYPIPv6           = 0x04
@@ -26,6 +27,12 @@ const (
 	socksRepCmdUnsupported  = 0x07
 	socksRepAddrUnsupported = 0x08
 )
+
+type socksRequest struct {
+	Command byte
+	Host    string
+	Port    int
+}
 
 func (s *Server) serveSocks(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.cfg.Socks.Listen)
@@ -74,12 +81,24 @@ func (s *Server) serveSocks(ctx context.Context) error {
 
 func (s *Server) handleSocksConn(ctx context.Context, conn net.Conn) {
 	setTCPKeepAlive(conn, s.cfg.Limits.TCPKeepAlive.Duration)
-	host, port, err := s.readSocksConnect(conn)
+	req, err := s.readSocksRequest(conn)
 	if err != nil {
 		s.log.Debug("socks_handshake_failed", "client", conn.RemoteAddr(), "error", err)
 		_ = conn.Close()
 		return
 	}
+	switch req.Command {
+	case socksCmdConnect:
+		s.handleSocksConnect(ctx, conn, req.Host, req.Port)
+	case socksCmdUDPAssociate:
+		s.handleSocksUDPAssociate(ctx, conn, req.Host, req.Port)
+	default:
+		_ = writeSocksReply(conn, socksRepCmdUnsupported)
+		_ = conn.Close()
+	}
+}
+
+func (s *Server) handleSocksConnect(ctx context.Context, conn net.Conn, host string, port int) {
 	if s.registry.ActiveStreamCount() >= s.cfg.Limits.MaxTotalStreams {
 		_ = writeSocksReply(conn, socksRepGeneral)
 		_ = conn.Close()
@@ -150,8 +169,71 @@ func (s *Server) handleSocksConn(ctx context.Context, conn net.Conn) {
 	stream.PumpClientToRunner()
 }
 
+func (s *Server) handleSocksUDPAssociate(ctx context.Context, conn net.Conn, host string, port int) {
+	// SOCKS5 UDP ASSOCIATE is anchored by this TCP control connection. The
+	// server replies with a local UDP relay address and keeps the association
+	// alive only while the control socket and selected runner remain alive.
+	runner := s.selectRunnerWithWaitForFeatures(ctx, featureUDPAssociate, featureUDPData)
+	if runner == nil {
+		go s.requestDispatch(context.Background(), "no_udp_runner")
+		_ = writeSocksReply(conn, socksRepGeneral)
+		_ = conn.Close()
+		s.log.Warn("udp_associate_rejected", "client", conn.RemoteAddr(), "reason", "no_ready_udp_runner")
+		return
+	}
+	assocID := s.nextStreamID()
+	assoc, err := NewUDPAssociation(s, runner, conn, assocID)
+	if err != nil {
+		_ = writeSocksReply(conn, socksRepGeneral)
+		_ = conn.Close()
+		s.log.Warn("udp_associate_rejected", "client", conn.RemoteAddr(), "reason", err)
+		return
+	}
+	if err := s.registry.AddUDPAssociation(runner, assoc); err != nil {
+		assoc.finishBeforeSocksReply("runner_unavailable", false)
+		_ = writeSocksReply(conn, socksRepGeneral)
+		_ = conn.Close()
+		s.log.Warn("udp_associate_rejected", "client", conn.RemoteAddr(), "runner_id", runner.ID, "reason", err)
+		return
+	}
+	payload := UDPAssocPayload{
+		Type:               "UDP_ASSOC",
+		DenyPrivateIPs:     s.cfg.Limits.DenyPrivateIPs,
+		DenyLoopbackIPs:    s.cfg.Limits.DenyLoopbackIPs,
+		DenyLinkLocalIPs:   s.cfg.Limits.DenyLinkLocalIPs,
+		AllowPorts:         s.cfg.Limits.UDPAllowPorts,
+		IdleTimeoutSec:     int64(s.cfg.Limits.UDPIdleTimeout.Duration.Seconds()),
+		FragmentTimeoutSec: int64(s.cfg.Limits.UDPFragmentTimeout.Duration.Seconds()),
+		MaxDatagramSize:    s.cfg.Limits.UDPMaxDatagramSize,
+	}
+	if err := s.registry.SendJSONFrame(runner, FrameUDPASSOC, assocID, payload); err != nil {
+		assoc.finishBeforeSocksReply("udp_assoc_send_failed", false)
+		_ = writeSocksReply(conn, socksRepGeneral)
+		_ = conn.Close()
+		s.log.Warn("udp_associate_rejected", "client", conn.RemoteAddr(), "runner_id", runner.ID, "reason", err)
+		return
+	}
+	result := assoc.WaitOpen(s.cfg.Limits.ConnectTimeout.Duration)
+	if !result.ok {
+		_ = writeSocksReply(conn, socksRepGeneral)
+		_ = conn.Close()
+		s.log.Warn("udp_associate_failed", "association_id", assocID, "runner_id", runner.ID, "code", result.code, "message", result.message)
+		return
+	}
+	if err := writeSocksReplyAddr(conn, socksRepSuccess, assoc.LocalAddr()); err != nil {
+		assoc.Close("socks_reply_failed", true)
+		return
+	}
+	s.log.Info("udp_association_open", "association_id", assocID, "runner_id", runner.ID, "client_requested", hostPort(host, port), "relay", assoc.LocalAddr().String())
+	assoc.Serve(ctx)
+}
+
 func (s *Server) selectRunnerWithWait(ctx context.Context) *RunnerRecord {
-	runner := s.registry.SelectRunner()
+	return s.selectRunnerWithWaitForFeatures(ctx)
+}
+
+func (s *Server) selectRunnerWithWaitForFeatures(ctx context.Context, features ...string) *RunnerRecord {
+	runner := s.registry.SelectRunnerForFeatures(features...)
 	if runner != nil || s.cfg.Limits.WaitRunnerTimeout.Duration <= 0 {
 		return runner
 	}
@@ -166,7 +248,7 @@ func (s *Server) selectRunnerWithWait(ctx context.Context) *RunnerRecord {
 		case <-deadline.C:
 			return nil
 		case <-ticker.C:
-			if runner := s.registry.SelectRunner(); runner != nil {
+			if runner := s.registry.SelectRunnerForFeatures(features...); runner != nil {
 				return runner
 			}
 		}
@@ -182,54 +264,57 @@ func (s *Server) nextStreamID() uint32 {
 	}
 }
 
-func (s *Server) readSocksConnect(conn net.Conn) (string, int, error) {
+func (s *Server) readSocksRequest(conn net.Conn) (socksRequest, error) {
 	header := make([]byte, 2)
 	if _, err := io.ReadFull(conn, header); err != nil {
-		return "", 0, err
+		return socksRequest{}, err
 	}
 	if header[0] != socksVersion {
-		return "", 0, fmt.Errorf("unsupported socks version %d", header[0])
+		return socksRequest{}, fmt.Errorf("unsupported socks version %d", header[0])
 	}
 	methods := make([]byte, int(header[1]))
 	if _, err := io.ReadFull(conn, methods); err != nil {
-		return "", 0, err
+		return socksRequest{}, err
 	}
 	method := s.chooseAuthMethod(methods)
 	if _, err := conn.Write([]byte{socksVersion, method}); err != nil {
-		return "", 0, err
+		return socksRequest{}, err
 	}
 	if method == socksAuthNoAccept {
-		return "", 0, fmt.Errorf("no acceptable auth method")
+		return socksRequest{}, fmt.Errorf("no acceptable auth method")
 	}
 	if method == socksAuthPassword {
 		if err := s.readPasswordAuth(conn); err != nil {
-			return "", 0, err
+			return socksRequest{}, err
 		}
 	}
 
 	req := make([]byte, 4)
 	if _, err := io.ReadFull(conn, req); err != nil {
-		return "", 0, err
+		return socksRequest{}, err
 	}
 	if req[0] != socksVersion {
-		return "", 0, fmt.Errorf("unsupported request version %d", req[0])
-	}
-	if req[1] != socksCmdConnect {
-		_ = writeSocksReply(conn, socksRepCmdUnsupported)
-		return "", 0, fmt.Errorf("unsupported socks command %d", req[1])
+		return socksRequest{}, fmt.Errorf("unsupported request version %d", req[0])
 	}
 
 	host, err := readSocksHost(conn, req[3])
 	if err != nil {
 		_ = writeSocksReply(conn, socksRepAddrUnsupported)
-		return "", 0, err
+		return socksRequest{}, err
 	}
 	portBytes := make([]byte, 2)
 	if _, err := io.ReadFull(conn, portBytes); err != nil {
-		return "", 0, err
+		return socksRequest{}, err
 	}
 	port := int(binary.BigEndian.Uint16(portBytes))
-	return host, port, nil
+	// The SOCKS request includes an address for every command. Read it before
+	// rejecting unsupported commands so malformed clients cannot desynchronize
+	// the parser or leave unread bytes behind this request.
+	if req[1] != socksCmdConnect && req[1] != socksCmdUDPAssociate {
+		_ = writeSocksReply(conn, socksRepCmdUnsupported)
+		return socksRequest{}, fmt.Errorf("unsupported socks command %d", req[1])
+	}
+	return socksRequest{Command: req[1], Host: host, Port: port}, nil
 }
 
 func (s *Server) chooseAuthMethod(methods []byte) byte {
@@ -312,6 +397,26 @@ func readSocksHost(conn net.Conn, atyp byte) (string, error) {
 
 func writeSocksReply(conn net.Conn, rep byte) error {
 	resp := []byte{socksVersion, rep, 0x00, socksATYPIPv4, 0, 0, 0, 0, 0, 0}
+	return writeAll(conn, resp)
+}
+
+func writeSocksReplyAddr(conn net.Conn, rep byte, addr *net.UDPAddr) error {
+	if addr == nil {
+		return writeSocksReply(conn, rep)
+	}
+	resp := []byte{socksVersion, rep, 0x00}
+	ip := addr.IP
+	if ip == nil || ip.IsUnspecified() {
+		ip = net.IPv4zero
+	}
+	if v4 := ip.To4(); v4 != nil {
+		resp = append(resp, socksATYPIPv4)
+		resp = append(resp, v4...)
+	} else {
+		resp = append(resp, socksATYPIPv6)
+		resp = append(resp, ip.To16()...)
+	}
+	resp = binary.BigEndian.AppendUint16(resp, uint16(addr.Port))
 	return writeAll(conn, resp)
 }
 
