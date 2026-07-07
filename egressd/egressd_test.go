@@ -13,6 +13,8 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +23,12 @@ import (
 
 func testLogger() *Logger {
 	return &Logger{level: levelError, out: log.New(io.Discard, "", 0)}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func testConfig() Config {
@@ -388,6 +396,68 @@ func TestDispatchBackoffNoStorm(t *testing.T) {
 	defer g.mu.Unlock()
 	if time.Until(g.backoffUntil) < 2*time.Second {
 		t.Fatalf("Retry-After was not respected, backoff_until=%s", g.backoffUntil)
+	}
+}
+
+func TestConcurrentDispatchSerializedByCooldown(t *testing.T) {
+	cfg := testConfig()
+	cfg.GitHub.Enabled = true
+	cfg.GitHub.Owner = "usr-null"
+	cfg.GitHub.Repo = "github-egress"
+	cfg.GitHub.WorkflowID = "egress-runner.yml"
+	cfg.GitHub.Ref = "main"
+	cfg.GitHub.DispatchCooldown = Duration{time.Hour}
+	cfg.GitHub.MaxQueuedRuns = 0
+	cfg.GitHub.MaxInProgressRuns = 0
+	cfg.Server.PublicURL = "wss://example.test/runner"
+
+	registry := NewRunnerRegistry(cfg, testLogger())
+	g := NewGitHubClient(cfg, testLogger())
+	var posts int32
+	g.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/runs"):
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"total_count":0}`)),
+			}, nil
+		case req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/dispatches"):
+			atomic.AddInt32(&posts, 1)
+			// Widen the race window that used to let parallel callers all pass
+			// cooldown/count checks before the first dispatch set lastDispatch.
+			time.Sleep(20 * time.Millisecond)
+			return &http.Response{
+				StatusCode: http.StatusNoContent,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		default:
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"message":"unexpected request"}`)),
+			}, nil
+		}
+	})}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := g.Dispatch(context.Background(), registry, "urgent"); err != nil {
+				t.Errorf("dispatch failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := atomic.LoadInt32(&posts); got != 1 {
+		t.Fatalf("expected one workflow dispatch, got %d", got)
+	}
+	if got := registry.ConnectingCount(); got != 1 {
+		t.Fatalf("expected one connecting runner, got %d", got)
 	}
 }
 

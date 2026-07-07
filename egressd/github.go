@@ -23,6 +23,7 @@ type GitHubClient struct {
 	token  string
 	client *http.Client
 
+	dispatchMu   sync.Mutex
 	mu           sync.Mutex
 	lastDispatch time.Time
 	backoffUntil time.Time
@@ -225,6 +226,13 @@ func (g *GitHubClient) ValidateRun(ctx context.Context, hello HelloPayload) erro
 }
 
 func (g *GitHubClient) Dispatch(ctx context.Context, registry *RunnerRegistry, reason string) error {
+	// Multiple server paths can request a runner at once: startup, SOCKS fast
+	// failure, heartbeat loss, and lifecycle min-ready checks. Serialize the
+	// complete check/count/create/dispatch sequence so they cannot all observe
+	// the same pre-cooldown state and burst several GitHub runs in parallel.
+	g.dispatchMu.Lock()
+	defer g.dispatchMu.Unlock()
+
 	g.mu.Lock()
 	now := time.Now()
 	if !g.lastDispatch.IsZero() && now.Sub(g.lastDispatch) < g.cfg.GitHub.DispatchCooldown.Duration {
