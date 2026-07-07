@@ -100,6 +100,20 @@ func (s *ServerStream) EnqueueData(data []byte) error {
 	case s.toClient <- copied:
 		return nil
 	default:
+	}
+
+	timeout := s.server.cfg.Limits.BackpressureTimeout.Duration
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-s.done:
+		return fmt.Errorf("stream closed")
+	case s.toClient <- copied:
+		return nil
+	case <-timer.C:
 		s.Close("backpressure_overflow", true)
 		return fmt.Errorf("stream backpressure overflow")
 	}

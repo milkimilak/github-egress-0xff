@@ -56,6 +56,7 @@ func testConfig() Config {
 	cfg.Limits.IdleStreamTimeout = Duration{500 * time.Millisecond}
 	cfg.Limits.TCPKeepAlive = Duration{100 * time.Millisecond}
 	cfg.Limits.PerStreamBuffer = 64 * 1024
+	cfg.Limits.BackpressureTimeout = Duration{10 * time.Millisecond}
 	return cfg
 }
 

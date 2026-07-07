@@ -126,6 +126,7 @@ type LimitsConfig struct {
 	WaitRunnerTimeout       Duration `yaml:"wait_runner_timeout"`
 	PerStreamBuffer         int      `yaml:"per_stream_buffer"`
 	PerRunnerBuffer         int      `yaml:"per_runner_buffer"`
+	BackpressureTimeout     Duration `yaml:"backpressure_timeout"`
 }
 
 type LoggingConfig struct {
@@ -194,6 +195,7 @@ func DefaultConfig() Config {
 			WaitRunnerTimeout:       Duration{0},
 			PerStreamBuffer:         1 << 20,
 			PerRunnerBuffer:         32 << 20,
+			BackpressureTimeout:     Duration{5 * time.Second},
 		},
 		Logging: LoggingConfig{
 			Level: "info",
@@ -260,6 +262,9 @@ func (c Config) Validate() error {
 	}
 	if c.Limits.PerStreamBuffer <= 0 {
 		return fmt.Errorf("limits.per_stream_buffer must be positive")
+	}
+	if c.Limits.BackpressureTimeout.Duration <= 0 {
+		return fmt.Errorf("limits.backpressure_timeout must be positive")
 	}
 	if c.Limits.UDPMaxDatagramSize <= 0 {
 		return fmt.Errorf("limits.udp_max_datagram_size must be positive")
