@@ -70,13 +70,13 @@ Create `egressd.yaml` in the repository root:
 ```yaml
 server:
   id: "srv-local"
-  public_url: "ws://127.0.0.1:8443/runner"
+  public_url: "ws://127.0.0.1:8081/runner"
 
 socks:
   listen: "127.0.0.1:1080"
 
 tunnel:
-  listen: "127.0.0.1:8443"
+  listen: "127.0.0.1:8081"
   token: "local-dev-token"
   transport: "websocket"
 
@@ -106,7 +106,7 @@ Terminal 2:
 ```sh
 cd egressd
 ./egressd runner \
-  --target ws://127.0.0.1:8443/runner \
+  --target ws://127.0.0.1:8081/runner \
   --token local-dev-token \
   --runner-id r-local \
   --server-id srv-local \
@@ -137,7 +137,7 @@ preflight behavior, token handling, and dispatch backoff.
 
 ## Admin Commands
 
-The admin API listens on `127.0.0.1:13579` by default.
+The admin API listens on `127.0.0.1:8080` by default.
 
 ```sh
 ./egressd status

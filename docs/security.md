@@ -12,17 +12,19 @@ socks:
   listen: "127.0.0.1:1080"
 
 admin:
-  listen: "127.0.0.1:13579"
+  listen: "127.0.0.1:8080"
 
 tunnel:
-  listen: "0.0.0.0:8443"
+  listen: "127.0.0.1:8081"
 ```
 
 Recommended exposure:
 
 - keep SOCKS local unless there is a clear access-control boundary;
 - keep admin local or behind an authenticated management plane;
-- expose the tunnel listener only as needed for GitHub Actions runners.
+- expose the runner endpoint through an authenticated/token-checked WebSocket
+  path behind TLS on port `443`; keep the tunnel backend on localhost when a
+  reverse proxy is available.
 
 The admin API has no built-in authentication.
 

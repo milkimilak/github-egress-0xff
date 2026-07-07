@@ -51,7 +51,7 @@ Request body:
     "server_id": "srv-main",
     "runner_id": "r_xxx",
     "runner_token": "rt_xxx",
-    "target_url": "wss://example.com:8443/runner"
+    "target_url": "wss://example.com/runner"
   }
 }
 ```
@@ -126,7 +126,7 @@ timeout so the server can drain or replace it cleanly.
 ```yaml
 server:
   id: "srv-main"
-  public_url: "wss://example.com:8443/runner"
+  public_url: "wss://example.com/runner"
 
 github:
   enabled: true

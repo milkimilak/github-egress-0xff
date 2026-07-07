@@ -43,7 +43,7 @@ Manual runner mode is useful for local testing or a custom scheduler.
 
 ```sh
 ./egressd runner \
-  --target ws://127.0.0.1:8443/runner \
+  --target ws://127.0.0.1:8081/runner \
   --token local-dev-token \
   --runner-id r-local \
   --generation 1 \
@@ -95,7 +95,7 @@ UDP forwarding is datagram relay. It does not provide reliability or ordering.
 Default admin address:
 
 ```text
-127.0.0.1:13579
+127.0.0.1:8080
 ```
 
 Commands:
@@ -111,7 +111,7 @@ Commands:
 Use a custom admin address:
 
 ```sh
-./egressd status --addr http://127.0.0.1:13580
+./egressd status --addr http://127.0.0.1:8082
 ```
 
 Endpoints:

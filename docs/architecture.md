@@ -27,8 +27,8 @@ The runner is a data-plane worker:
 target host
   egressd server
     |-- SOCKS5 listener       127.0.0.1:1080 by default
-    |-- tunnel listener       /runner WebSocket
-    |-- admin listener        127.0.0.1:13579 by default
+    |-- tunnel listener       127.0.0.1:8081 by default
+    |-- admin listener        127.0.0.1:8080 by default
     `-- runner registry
 
 GitHub Actions job

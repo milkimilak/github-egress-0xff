@@ -8,12 +8,17 @@
 
 Fields omitted from YAML use defaults from `DefaultConfig()`.
 
+For production, keep the runtime config outside the source checkout, for example
+`/etc/egressd/egressd.yaml`. The repository should contain workflow code and
+documentation, not host-specific tokens, ports, or strict `expected_head_sha`
+values.
+
 ## Example
 
 ```yaml
 server:
   id: "srv-main"
-  public_url: "wss://example.com:8443/runner"
+  public_url: "wss://example.com/runner"
   shutdown_grace: "10s"
 
 socks:
@@ -24,7 +29,7 @@ socks:
   password: ""
 
 tunnel:
-  listen: "0.0.0.0:8443"
+  listen: "127.0.0.1:8081"
   token: "long-random-shared-token"
   transport: "websocket"
   max_frame_size: 1048576
@@ -88,7 +93,7 @@ logging:
   json: false
 
 admin:
-  listen: "127.0.0.1:13579"
+  listen: "127.0.0.1:8080"
 ```
 
 ## `server`
@@ -125,7 +130,10 @@ admin:
 ## `tunnel`
 
 `listen`
-: WebSocket tunnel listen address.
+: WebSocket tunnel listen address. The default is a localhost backend intended
+  for a TLS reverse proxy on standard HTTPS port `443`. If you expose the
+  tunnel listener directly, bind it explicitly and protect it at the network
+  edge.
 
 `token`
 : Static token for manual/local runner mode. GitHub dispatch uses generated

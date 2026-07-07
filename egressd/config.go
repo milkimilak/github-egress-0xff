@@ -147,7 +147,7 @@ func DefaultConfig() Config {
 			Listen: "127.0.0.1:1080",
 		},
 		Tunnel: TunnelConfig{
-			Listen:              "0.0.0.0:8443",
+			Listen:              "127.0.0.1:8081",
 			Transport:           "websocket",
 			MaxFrameSize:        1 << 20,
 			OutboundQueueFrames: 1024,
@@ -199,7 +199,7 @@ func DefaultConfig() Config {
 			Level: "info",
 		},
 		Admin: AdminConfig{
-			Listen: "127.0.0.1:13579",
+			Listen: "127.0.0.1:8080",
 		},
 	}
 }
