@@ -53,6 +53,7 @@ type UDPAssociation struct {
 	ID      uint32
 	server  *Server
 	runner  *RunnerRecord
+	Channel *RunnerDataChannel
 	control net.Conn
 	udpConn *net.UDPConn
 
@@ -75,7 +76,7 @@ type UDPAssociation struct {
 	lastActivity atomic.Int64
 }
 
-func NewUDPAssociation(server *Server, runner *RunnerRecord, control net.Conn, assocID uint32) (*UDPAssociation, error) {
+func NewUDPAssociation(server *Server, runner *RunnerRecord, control net.Conn, assocID uint32, channel ...*RunnerDataChannel) (*UDPAssociation, error) {
 	bindAddr, err := udpRelayBindAddress(server.cfg.Socks.Listen)
 	if err != nil {
 		return nil, err
@@ -92,10 +93,15 @@ func NewUDPAssociation(server *Server, runner *RunnerRecord, control net.Conn, a
 	if queueFrames < 1 {
 		queueFrames = 1
 	}
+	var dataChannel *RunnerDataChannel
+	if len(channel) > 0 {
+		dataChannel = channel[0]
+	}
 	assoc := &UDPAssociation{
 		ID:        assocID,
 		server:    server,
 		runner:    runner,
+		Channel:   dataChannel,
 		control:   control,
 		udpConn:   udpConn,
 		openCh:    make(chan openResult, 1),
@@ -315,7 +321,7 @@ func (a *UDPAssociation) handleClientDatagram(addr *net.UDPAddr, data []byte) {
 	a.recordFlow(packet.Host, packet.Port)
 	a.bytesIn.Add(int64(len(packet.Data)))
 	a.datagramsIn.Add(1)
-	if err := a.server.registry.SendFrame(a.runner, Frame{Type: FrameUDPDATA, StreamID: a.ID, Payload: payload}); err != nil {
+	if err := a.server.registry.SendDataFrame(a.runner, a.Channel, Frame{Type: FrameUDPDATA, StreamID: a.ID, Payload: payload}); err != nil {
 		a.Close("runner_write_failed", false)
 		return
 	}
@@ -455,7 +461,7 @@ func (a *UDPAssociation) Close(reason string, sendClose bool) {
 		close(a.done)
 		a.server.registry.RemoveUDPAssociation(a.runner, a.ID)
 		if sendClose {
-			_ = a.server.registry.SendJSONFrame(a.runner, FrameUDPCLOSE, a.ID, ClosePayload{Type: "UDP_CLOSE", Reason: reason})
+			_ = a.server.registry.SendDataJSONFrame(a.runner, a.Channel, FrameUDPCLOSE, a.ID, ClosePayload{Type: "UDP_CLOSE", Reason: reason})
 		}
 		_ = a.udpConn.Close()
 		_ = a.control.Close()
@@ -477,7 +483,7 @@ func (a *UDPAssociation) finishBeforeSocksReply(reason string, sendClose bool) {
 		close(a.done)
 		a.server.registry.RemoveUDPAssociation(a.runner, a.ID)
 		if sendClose {
-			_ = a.server.registry.SendJSONFrame(a.runner, FrameUDPCLOSE, a.ID, ClosePayload{Type: "UDP_CLOSE", Reason: reason})
+			_ = a.server.registry.SendDataJSONFrame(a.runner, a.Channel, FrameUDPCLOSE, a.ID, ClosePayload{Type: "UDP_CLOSE", Reason: reason})
 		}
 		_ = a.udpConn.Close()
 		a.setOpenResult(openResult{ok: false, code: "closed", message: reason})

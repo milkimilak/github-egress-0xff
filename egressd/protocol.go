@@ -16,19 +16,22 @@ const protocolVersion = 1
 type FrameType uint8
 
 const (
-	FrameHELLO      FrameType = 1
-	FrameHELLOOK    FrameType = 2
-	FrameHELLOERR   FrameType = 3
-	FramePING       FrameType = 4
-	FramePONG       FrameType = 5
-	FrameTCPOPEN    FrameType = 6
-	FrameTCPOPENOK  FrameType = 7
-	FrameTCPOPENERR FrameType = 8
-	FrameTCPDATA    FrameType = 9
-	FrameTCPCLOSE   FrameType = 10
-	FrameDRAINING   FrameType = 11
-	FrameSTATS      FrameType = 12
-	FrameGOAWAY     FrameType = 13
+	FrameHELLO        FrameType = 1
+	FrameHELLOOK      FrameType = 2
+	FrameHELLOERR     FrameType = 3
+	FramePING         FrameType = 4
+	FramePONG         FrameType = 5
+	FrameTCPOPEN      FrameType = 6
+	FrameTCPOPENOK    FrameType = 7
+	FrameTCPOPENERR   FrameType = 8
+	FrameTCPDATA      FrameType = 9
+	FrameTCPCLOSE     FrameType = 10
+	FrameDRAINING     FrameType = 11
+	FrameSTATS        FrameType = 12
+	FrameGOAWAY       FrameType = 13
+	FrameDATAHELLO    FrameType = 14
+	FrameDATAHELLOOK  FrameType = 15
+	FrameDATAHELLOERR FrameType = 16
 
 	// SOCKS5 UDP ASSOCIATE frames. They share the frame header with TCP streams,
 	// but StreamID carries a UDP association id, not a TCP stream id.
@@ -58,6 +61,9 @@ const (
 	// SOCKS FRAG reassembly is handled on the server side; tunnel UDP_DATA
 	// always carries complete UDP datagrams.
 	featureUDPFragNone = "udp-frag-none"
+	// Splits control/heartbeat from high-volume stream DATA. Older runners can
+	// keep using the single WebSocket path when this feature is absent.
+	featureMultiDataChannel = "multi-data-channel"
 )
 
 type Frame struct {
@@ -143,6 +149,8 @@ type HelloOKPayload struct {
 	HeartbeatTimeoutSec  int64  `json:"heartbeat_timeout_sec"`
 	MaxStreams           int    `json:"max_streams"`
 	SessionToken         string `json:"session_token,omitempty"`
+	DataChannelCount     int    `json:"data_channel_count,omitempty"`
+	MinDataChannels      int    `json:"min_data_channels,omitempty"`
 }
 
 type HelloErrPayload struct {
@@ -214,6 +222,26 @@ type StatsPayload struct {
 	ActiveStreams int    `json:"active_streams"`
 }
 
+type DataHelloPayload struct {
+	Type            string `json:"type"`
+	ProtocolVersion int    `json:"protocol_version"`
+	RunnerID        string `json:"runner_id"`
+	Generation      int    `json:"generation"`
+	ChannelID       uint32 `json:"channel_id"`
+	TokenID         string `json:"token_id"`
+	ServerID        string `json:"server_id"`
+}
+
+type DataHelloOKPayload struct {
+	Type string `json:"type"`
+}
+
+type DataHelloErrPayload struct {
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
 func nowRFC3339() string {
 	return time.Now().UTC().Format(time.RFC3339)
 }
@@ -246,6 +274,12 @@ func frameTypeName(t FrameType) string {
 		return "STATS"
 	case FrameGOAWAY:
 		return "GOAWAY"
+	case FrameDATAHELLO:
+		return "DATA_HELLO"
+	case FrameDATAHELLOOK:
+		return "DATA_HELLO_OK"
+	case FrameDATAHELLOERR:
+		return "DATA_HELLO_ERR"
 	case FrameUDPASSOC:
 		return "UDP_ASSOC"
 	case FrameUDPASSOCOK:

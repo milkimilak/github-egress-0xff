@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -76,6 +77,12 @@ func testHello(token string) HelloPayload {
 		Version:             version,
 		Features:            []string{"tcp-connect", "heartbeat", "drain"},
 	}
+}
+
+func testHelloMulti(token string) HelloPayload {
+	hello := testHello(token)
+	hello.Features = append(hello.Features, featureMultiDataChannel)
+	return hello
 }
 
 func acceptTestRunner(t *testing.T, registry *RunnerRegistry, token string) (*RunnerRecord, string) {
@@ -160,6 +167,144 @@ func TestRunnerSelectionIgnoresLostDrainingExpired(t *testing.T) {
 	registry.mu.Unlock()
 	if got := registry.SelectRunner(); got == nil || got.ID != "ready" {
 		t.Fatalf("expected ready runner, got %#v", got)
+	}
+}
+
+func TestRunnerReadyRequiresMinDataChannels(t *testing.T) {
+	cfg := testConfig()
+	cfg.Runner.DataChannels = 2
+	cfg.Runner.MinDataChannels = 2
+	registry := NewRunnerRegistry(cfg, testLogger())
+	controlConn := &TunnelConn{}
+	result, code, msg := registry.AcceptHello(testHelloMulti(cfg.Tunnel.Token), controlConn)
+	if code != "" {
+		t.Fatalf("AcceptHello failed: %s %s", code, msg)
+	}
+	if got := registry.ReadyCount(); got != 0 {
+		t.Fatalf("runner should not be READY before data channels connect, got %d", got)
+	}
+	for channelID := uint32(1); channelID <= 2; channelID++ {
+		_, code, msg := registry.AcceptDataHello(DataHelloPayload{
+			Type:            "DATA_HELLO",
+			ProtocolVersion: protocolVersion,
+			RunnerID:        result.record.ID,
+			Generation:      result.record.Generation,
+			ChannelID:       channelID,
+			TokenID:         result.sessionToken,
+			ServerID:        cfg.Server.ID,
+		}, &TunnelConn{})
+		if code != "" {
+			t.Fatalf("AcceptDataHello channel %d failed: %s %s", channelID, code, msg)
+		}
+		if channelID == 1 && registry.ReadyCount() != 0 {
+			t.Fatalf("runner became READY before min data channels")
+		}
+	}
+	if got := registry.ReadyCount(); got != 1 {
+		t.Fatalf("runner should be READY after min data channels, got %d", got)
+	}
+}
+
+func TestSelectorUsesLeastLoadedDataChannel(t *testing.T) {
+	cfg := testConfig()
+	cfg.Runner.DataChannels = 2
+	cfg.Runner.MinDataChannels = 1
+	registry := NewRunnerRegistry(cfg, testLogger())
+	now := time.Now()
+	ch1 := &RunnerDataChannel{ID: 1, Conn: &TunnelConn{}, ConnectedAt: now, Active: map[uint32]struct{}{1: {}, 2: {}}, ActiveUDP: map[uint32]struct{}{}}
+	ch2 := &RunnerDataChannel{ID: 2, Conn: &TunnelConn{}, ConnectedAt: now, Active: map[uint32]struct{}{}, ActiveUDP: map[uint32]struct{}{}}
+	rec := &RunnerRecord{
+		ID:            "r-multi",
+		State:         RunnerREADY,
+		Hello:         testHelloMulti(""),
+		Conn:          &TunnelConn{},
+		StartedAt:     now,
+		LastHeartbeat: now,
+		Active:        map[uint32]*ServerStream{},
+		ActiveUDP:     map[uint32]*UDPAssociation{},
+		DataChannels:  map[uint32]*RunnerDataChannel{1: ch1, 2: ch2},
+	}
+	registry.mu.Lock()
+	registry.runners[rec.ID] = rec
+	registry.mu.Unlock()
+	route := registry.SelectRouteForFeatures()
+	if route == nil || route.Channel == nil || route.Channel.ID != 2 {
+		t.Fatalf("expected least-loaded data channel 2, got %#v", route)
+	}
+}
+
+func TestDataChannelWriteFailureClosesOnlyAssignedStreams(t *testing.T) {
+	cfg := testConfig()
+	cfg.Runner.DataChannels = 2
+	cfg.Runner.MinDataChannels = 1
+	srv, err := NewServer(cfg, testLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	ch1 := &RunnerDataChannel{ID: 1, Conn: &TunnelConn{}, ConnectedAt: now, Active: map[uint32]struct{}{}, ActiveUDP: map[uint32]struct{}{}}
+	ch2 := &RunnerDataChannel{ID: 2, Conn: &TunnelConn{}, ConnectedAt: now, Active: map[uint32]struct{}{}, ActiveUDP: map[uint32]struct{}{}}
+	rec := &RunnerRecord{
+		ID:            "r-data-loss",
+		State:         RunnerREADY,
+		Hello:         testHelloMulti(""),
+		Conn:          &TunnelConn{},
+		StartedAt:     now,
+		LastHeartbeat: now,
+		Active:        map[uint32]*ServerStream{},
+		ActiveUDP:     map[uint32]*UDPAssociation{},
+		DataChannels:  map[uint32]*RunnerDataChannel{1: ch1, 2: ch2},
+	}
+	srv.registry.mu.Lock()
+	srv.registry.runners[rec.ID] = rec
+	srv.registry.mu.Unlock()
+	client1, server1 := net.Pipe()
+	defer client1.Close()
+	client2, server2 := net.Pipe()
+	defer client2.Close()
+	stream1 := NewServerStream(srv, rec, server1, 1, ch1)
+	stream2 := NewServerStream(srv, rec, server2, 2, ch2)
+	if err := srv.registry.AddStream(rec, stream1); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.registry.AddStream(rec, stream2); err != nil {
+		t.Fatal(err)
+	}
+	defer stream2.Close("test_done", false)
+
+	if !srv.registry.MarkDataChannelLost(rec, ch1, "test_write_failed") {
+		t.Fatalf("expected data channel loss to be recorded")
+	}
+	if got := srv.registry.ActiveStreamCount(); got != 1 {
+		t.Fatalf("expected only one active stream after channel loss, got %d", got)
+	}
+	if srv.registry.FindStream(rec, 1) != nil {
+		t.Fatalf("stream on lost data channel remained registered")
+	}
+	if srv.registry.FindStream(rec, 2) == nil {
+		t.Fatalf("stream on healthy data channel was closed")
+	}
+	rec.mu.Lock()
+	state := rec.State
+	rec.mu.Unlock()
+	if state != RunnerREADY {
+		t.Fatalf("runner should stay READY while min data channels remain, got %s", state)
+	}
+}
+
+func TestControlWriteNotBlockedByDataBackpressure(t *testing.T) {
+	cfg := testConfig()
+	registry := NewRunnerRegistry(cfg, testLogger())
+	control := &TunnelConn{maxFrameSize: 1024, writeCh: make(chan []byte, 1), done: make(chan struct{})}
+	dataConn := &TunnelConn{maxFrameSize: 1024, writeCh: make(chan []byte, 1), done: make(chan struct{})}
+	dataConn.writeCh <- []byte("queued")
+	channel := &RunnerDataChannel{ID: 1, Conn: dataConn, Active: map[uint32]struct{}{}, ActiveUDP: map[uint32]struct{}{}}
+	rec := &RunnerRecord{ID: "r-queues", Conn: control, DataChannels: map[uint32]*RunnerDataChannel{1: channel}}
+	if err := registry.SendDataFrame(rec, channel, Frame{Type: FrameTCPDATA, StreamID: 1, Payload: []byte("x")}); !errors.Is(err, ErrTunnelBackpressure) {
+		t.Fatalf("expected data backpressure, got %v", err)
+	}
+	if err := registry.SendFrame(rec, Frame{Type: FramePING, Payload: []byte("{}")}); err != nil {
+		t.Fatalf("control write should not be blocked by data queue: %v", err)
 	}
 }
 

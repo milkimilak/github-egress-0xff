@@ -10,6 +10,7 @@ import (
 
 type RunnerUDPAssociation struct {
 	session         *RunnerSession
+	channel         *RunnerDataSession
 	id              uint32
 	limits          LimitsConfig
 	idleTimeout     time.Duration
@@ -26,7 +27,7 @@ type RunnerUDPAssociation struct {
 // RunnerUDPAssociation receives complete UDP datagrams from the server. It keeps
 // one UDP socket per destination flow so replies can be attributed to the source
 // address that the SOCKS client originally targeted.
-func NewRunnerUDPAssociation(session *RunnerSession, id uint32, payload UDPAssocPayload) *RunnerUDPAssociation {
+func NewRunnerUDPAssociation(session *RunnerSession, channel *RunnerDataSession, id uint32, payload UDPAssocPayload) *RunnerUDPAssociation {
 	maxDatagram := payload.MaxDatagramSize
 	if maxDatagram <= 0 {
 		maxDatagram = 65507
@@ -34,6 +35,7 @@ func NewRunnerUDPAssociation(session *RunnerSession, id uint32, payload UDPAssoc
 	queueFrames := session.clientUDPQueueFrames(maxDatagram)
 	assoc := &RunnerUDPAssociation{
 		session:         session,
+		channel:         channel,
 		id:              id,
 		limits:          udpLimitsFromPayload(payload),
 		idleTimeout:     time.Duration(payload.IdleTimeoutSec) * time.Second,
@@ -86,7 +88,7 @@ func (a *RunnerUDPAssociation) outboundLoop() {
 			}
 			flow, err := a.getFlow(packet.Host, packet.Port)
 			if err != nil {
-				_ = a.session.tunnel.WriteJSONFrame(FrameUDPERROR, a.id, UDPErrorPayload{Type: "UDP_ERROR", Code: "policy_denied", Message: err.Error()})
+				_ = a.channel.WriteJSONFrame(FrameUDPERROR, a.id, UDPErrorPayload{Type: "UDP_ERROR", Code: "policy_denied", Message: err.Error()})
 				continue
 			}
 			if err := flow.Write(packet.Data); err != nil {
@@ -151,7 +153,7 @@ func (a *RunnerUDPAssociation) Close(reason string, sendClose bool) {
 			flow.Close(reason, false)
 		}
 		if sendClose {
-			_ = a.session.tunnel.WriteJSONFrame(FrameUDPCLOSE, a.id, ClosePayload{Type: "UDP_CLOSE", Reason: reason})
+			_ = a.channel.WriteJSONFrame(FrameUDPCLOSE, a.id, ClosePayload{Type: "UDP_CLOSE", Reason: reason})
 		}
 	})
 }
@@ -204,7 +206,7 @@ func (f *RunnerUDPFlow) readLoop() {
 			if encodeErr != nil {
 				continue
 			}
-			if writeErr := f.assoc.session.tunnel.WriteFrame(Frame{Type: FrameUDPDATA, StreamID: f.assoc.id, Payload: payload}); writeErr != nil {
+			if writeErr := f.assoc.channel.WriteFrame(Frame{Type: FrameUDPDATA, StreamID: f.assoc.id, Payload: payload}); writeErr != nil {
 				f.assoc.Close("server_write_failed", false)
 				return
 			}
@@ -222,7 +224,7 @@ func (f *RunnerUDPFlow) Close(reason string, sendClose bool) {
 		f.assoc.removeFlow(f.key)
 		_ = f.conn.Close()
 		if sendClose {
-			_ = f.assoc.session.tunnel.WriteJSONFrame(FrameUDPERROR, f.assoc.id, UDPErrorPayload{Type: "UDP_ERROR", Code: "flow_closed", Message: reason})
+			_ = f.assoc.channel.WriteJSONFrame(FrameUDPERROR, f.assoc.id, UDPErrorPayload{Type: "UDP_ERROR", Code: "flow_closed", Message: reason})
 		}
 	})
 }

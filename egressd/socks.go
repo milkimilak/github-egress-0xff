@@ -112,17 +112,18 @@ func (s *Server) handleSocksConnect(ctx context.Context, conn net.Conn, host str
 		return
 	}
 
-	runner := s.selectRunnerWithWait(ctx)
-	if runner == nil {
+	route := s.selectRouteWithWait(ctx)
+	if route == nil {
 		go s.requestDispatch(context.Background(), "no_ready_runner")
 		_ = writeSocksReply(conn, socksRepGeneral)
 		_ = conn.Close()
 		s.log.Warn("socks_connect_rejected", "dst", hostPort(host, port), "reason", "no_ready_runner")
 		return
 	}
+	runner := route.Runner
 
 	streamID := s.nextStreamID()
-	stream := NewServerStream(s, runner, conn, streamID)
+	stream := NewServerStream(s, runner, conn, streamID, route.Channel)
 	if err := s.registry.AddStream(runner, stream); err != nil {
 		stream.finishBeforeSocksReply("runner_unavailable", false)
 		_ = writeSocksReply(conn, socksRepGeneral)
@@ -144,7 +145,7 @@ func (s *Server) handleSocksConnect(ctx context.Context, conn net.Conn, host str
 	}
 	// Do not resolve DOMAIN locally here. The runner must perform DNS resolution
 	// so the observed egress path and policy checks match the remote environment.
-	if err := s.registry.SendJSONFrame(runner, FrameOPEN, streamID, open); err != nil {
+	if err := s.registry.SendDataJSONFrame(runner, route.Channel, FrameOPEN, streamID, open); err != nil {
 		stream.finishBeforeSocksReply("open_send_failed", false)
 		_ = writeSocksReply(conn, socksRepGeneral)
 		_ = conn.Close()
@@ -173,16 +174,17 @@ func (s *Server) handleSocksUDPAssociate(ctx context.Context, conn net.Conn, hos
 	// SOCKS5 UDP ASSOCIATE is anchored by this TCP control connection. The
 	// server replies with a local UDP relay address and keeps the association
 	// alive only while the control socket and selected runner remain alive.
-	runner := s.selectRunnerWithWaitForFeatures(ctx, featureUDPAssociate, featureUDPData)
-	if runner == nil {
+	route := s.selectRouteWithWaitForFeatures(ctx, featureUDPAssociate, featureUDPData)
+	if route == nil {
 		go s.requestDispatch(context.Background(), "no_udp_runner")
 		_ = writeSocksReply(conn, socksRepGeneral)
 		_ = conn.Close()
 		s.log.Warn("udp_associate_rejected", "client", conn.RemoteAddr(), "reason", "no_ready_udp_runner")
 		return
 	}
+	runner := route.Runner
 	assocID := s.nextStreamID()
-	assoc, err := NewUDPAssociation(s, runner, conn, assocID)
+	assoc, err := NewUDPAssociation(s, runner, conn, assocID, route.Channel)
 	if err != nil {
 		_ = writeSocksReply(conn, socksRepGeneral)
 		_ = conn.Close()
@@ -206,7 +208,7 @@ func (s *Server) handleSocksUDPAssociate(ctx context.Context, conn net.Conn, hos
 		FragmentTimeoutSec: int64(s.cfg.Limits.UDPFragmentTimeout.Duration.Seconds()),
 		MaxDatagramSize:    s.cfg.Limits.UDPMaxDatagramSize,
 	}
-	if err := s.registry.SendJSONFrame(runner, FrameUDPASSOC, assocID, payload); err != nil {
+	if err := s.registry.SendDataJSONFrame(runner, route.Channel, FrameUDPASSOC, assocID, payload); err != nil {
 		assoc.finishBeforeSocksReply("udp_assoc_send_failed", false)
 		_ = writeSocksReply(conn, socksRepGeneral)
 		_ = conn.Close()
@@ -229,13 +231,29 @@ func (s *Server) handleSocksUDPAssociate(ctx context.Context, conn net.Conn, hos
 }
 
 func (s *Server) selectRunnerWithWait(ctx context.Context) *RunnerRecord {
-	return s.selectRunnerWithWaitForFeatures(ctx)
+	route := s.selectRouteWithWaitForFeatures(ctx)
+	if route == nil {
+		return nil
+	}
+	return route.Runner
 }
 
 func (s *Server) selectRunnerWithWaitForFeatures(ctx context.Context, features ...string) *RunnerRecord {
-	runner := s.registry.SelectRunnerForFeatures(features...)
-	if runner != nil || s.cfg.Limits.WaitRunnerTimeout.Duration <= 0 {
-		return runner
+	route := s.selectRouteWithWaitForFeatures(ctx, features...)
+	if route == nil {
+		return nil
+	}
+	return route.Runner
+}
+
+func (s *Server) selectRouteWithWait(ctx context.Context) *RunnerRoute {
+	return s.selectRouteWithWaitForFeatures(ctx)
+}
+
+func (s *Server) selectRouteWithWaitForFeatures(ctx context.Context, features ...string) *RunnerRoute {
+	route := s.registry.SelectRouteForFeatures(features...)
+	if route != nil || s.cfg.Limits.WaitRunnerTimeout.Duration <= 0 {
+		return route
 	}
 	deadline := time.NewTimer(s.cfg.Limits.WaitRunnerTimeout.Duration)
 	defer deadline.Stop()
@@ -248,8 +266,8 @@ func (s *Server) selectRunnerWithWaitForFeatures(ctx context.Context, features .
 		case <-deadline.C:
 			return nil
 		case <-ticker.C:
-			if runner := s.registry.SelectRunnerForFeatures(features...); runner != nil {
-				return runner
+			if route := s.registry.SelectRouteForFeatures(features...); route != nil {
+				return route
 			}
 		}
 	}

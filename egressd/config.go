@@ -62,9 +62,12 @@ type TunnelConfig struct {
 	Transport    string `yaml:"transport"`
 	MaxFrameSize int    `yaml:"max_frame_size"`
 	// Bounds per-tunnel queued writes so a broken WebSocket cannot grow memory.
-	OutboundQueueFrames int      `yaml:"outbound_queue_frames"`
-	ReadTimeout         Duration `yaml:"read_timeout"`
-	WriteTimeout        Duration `yaml:"write_timeout"`
+	OutboundQueueFrames int `yaml:"outbound_queue_frames"`
+	// Optional override for stream-bearing data channels. If unset, the normal
+	// outbound queue size is used for both legacy and data-channel writes.
+	DataOutboundQueueFrames int      `yaml:"data_outbound_queue_frames"`
+	ReadTimeout             Duration `yaml:"read_timeout"`
+	WriteTimeout            Duration `yaml:"write_timeout"`
 }
 
 type RunnerConfig struct {
@@ -82,6 +85,10 @@ type RunnerConfig struct {
 	MinReadyRunners      int      `yaml:"min_ready_runners"`
 	MaxStreamsPerRunner  int      `yaml:"max_streams_per_runner"`
 	EmergencyUseDraining bool     `yaml:"emergency_use_draining"`
+	// DataChannels split stream traffic away from the heartbeat/control tunnel
+	// when both sides advertise the multi-data-channel feature.
+	DataChannels    int `yaml:"data_channels"`
+	MinDataChannels int `yaml:"min_data_channels"`
 }
 
 type GitHubConfig struct {
@@ -168,6 +175,8 @@ func DefaultConfig() Config {
 			MaxReadyRunners:     3,
 			MinReadyRunners:     1,
 			MaxStreamsPerRunner: 256,
+			DataChannels:        4,
+			MinDataChannels:     2,
 		},
 		GitHub: GitHubConfig{
 			TokenEnv:           "GITHUB_PAT",
@@ -248,8 +257,20 @@ func (c Config) Validate() error {
 	if c.Tunnel.OutboundQueueFrames <= 0 {
 		return fmt.Errorf("tunnel.outbound_queue_frames must be positive")
 	}
+	if c.Tunnel.DataOutboundQueueFrames < 0 {
+		return fmt.Errorf("tunnel.data_outbound_queue_frames cannot be negative")
+	}
 	if c.Runner.MaxStreamsPerRunner <= 0 {
 		return fmt.Errorf("runner.max_streams_per_runner must be positive")
+	}
+	if c.Runner.DataChannels < 0 || c.Runner.MinDataChannels < 0 {
+		return fmt.Errorf("runner data channel limits cannot be negative")
+	}
+	if c.Runner.DataChannels == 0 && c.Runner.MinDataChannels > 0 {
+		return fmt.Errorf("runner.min_data_channels requires runner.data_channels")
+	}
+	if c.Runner.DataChannels > 0 && c.Runner.MinDataChannels > c.Runner.DataChannels {
+		return fmt.Errorf("runner.min_data_channels cannot exceed runner.data_channels")
 	}
 	if c.Runner.MinReadyRunners < 0 || c.Runner.MaxReadyRunners < 0 {
 		return fmt.Errorf("runner ready limits cannot be negative")

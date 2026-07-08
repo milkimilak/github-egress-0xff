@@ -131,12 +131,19 @@ func (s *Server) handleRunnerWebSocket(w http.ResponseWriter, r *http.Request) {
 		s.log.Warn("runner_upgrade_failed", "error", err)
 		return
 	}
-	conn := NewTunnelConn(ws, s.cfg.Tunnel.MaxFrameSize, s.cfg.Tunnel.ReadTimeout.Duration, s.cfg.Tunnel.WriteTimeout.Duration, s.cfg.Tunnel.OutboundQueueFrames)
-
-	frame, err := conn.ReadFrame()
+	frame, err := s.readInitialRunnerFrame(ws)
 	if err != nil {
 		s.log.Warn("runner_hello_read_failed", "error", err)
-		_ = conn.Close()
+		_ = ws.Close()
+		return
+	}
+	queueFrames := s.cfg.Tunnel.OutboundQueueFrames
+	if frame.Type == FrameDATAHELLO {
+		queueFrames = s.dataOutboundQueueFrames()
+	}
+	conn := NewTunnelConn(ws, s.cfg.Tunnel.MaxFrameSize, s.cfg.Tunnel.ReadTimeout.Duration, s.cfg.Tunnel.WriteTimeout.Duration, queueFrames)
+	if frame.Type == FrameDATAHELLO {
+		s.handleRunnerDataWebSocket(r.Context(), conn, frame)
 		return
 	}
 	if frame.Type != FrameHELLO {
@@ -178,22 +185,88 @@ func (s *Server) handleRunnerWebSocket(w http.ResponseWriter, r *http.Request) {
 		HeartbeatTimeoutSec:  int64(s.cfg.Runner.HeartbeatTimeout.Duration.Seconds()),
 		MaxStreams:           s.cfg.Runner.MaxStreamsPerRunner,
 		SessionToken:         result.sessionToken,
+		DataChannelCount:     result.dataChannelCount,
+		MinDataChannels:      result.minDataChannels,
 	})
 	if err != nil {
 		s.registry.MarkLostIfConn(result.record, conn, "hello_ok_write_failed")
 		return
 	}
 
-	s.log.Info("runner_hello", "runner_id", hello.RunnerID, "run_id", hello.RunID, "generation", hello.Generation)
+	s.log.Info("runner_hello", "runner_id", hello.RunnerID, "run_id", hello.RunID, "generation", hello.Generation, "data_channels", result.dataChannelCount)
 	if result.reconnected {
 		s.log.Info("runner_reconnected", "runner_id", hello.RunnerID)
-	} else {
+	} else if result.dataChannelCount == 0 {
 		s.log.Info("runner_ready", "runner_id", hello.RunnerID)
+	} else {
+		s.log.Info("runner_connecting", "runner_id", hello.RunnerID, "min_data_channels", result.minDataChannels)
 	}
 
 	reason := s.runnerReadLoop(r.Context(), result.record, conn)
 	if reason != "" && s.registry.MarkLostIfConn(result.record, conn, reason) {
 		go s.requestDispatch(context.Background(), "runner_lost")
+	}
+}
+
+func (s *Server) readInitialRunnerFrame(ws *websocket.Conn) (Frame, error) {
+	maxFrameSize := s.cfg.Tunnel.MaxFrameSize
+	if maxFrameSize <= 0 {
+		maxFrameSize = 1 << 20
+	}
+	ws.SetReadLimit(int64(maxFrameSize + frameHeaderSize))
+	if timeout := s.cfg.Tunnel.ReadTimeout.Duration; timeout > 0 {
+		_ = ws.SetReadDeadline(time.Now().Add(timeout))
+	}
+	mt, data, err := ws.ReadMessage()
+	if err != nil {
+		return Frame{}, err
+	}
+	if mt != websocket.BinaryMessage {
+		return Frame{}, fmt.Errorf("non-binary websocket message")
+	}
+	return DecodeFrame(data, maxFrameSize)
+}
+
+func (s *Server) dataOutboundQueueFrames() int {
+	if s.cfg.Tunnel.DataOutboundQueueFrames > 0 {
+		return s.cfg.Tunnel.DataOutboundQueueFrames
+	}
+	return s.cfg.Tunnel.OutboundQueueFrames
+}
+
+func (s *Server) handleRunnerDataWebSocket(ctx context.Context, conn *TunnelConn, first Frame) {
+	hello, err := decodeJSONFrame[DataHelloPayload](first)
+	if err != nil {
+		_ = conn.WriteJSONFrame(FrameDATAHELLOERR, 0, DataHelloErrPayload{Type: "DATA_HELLO_ERR", Code: "bad_hello", Message: "invalid DATA_HELLO JSON"})
+		_ = conn.Close()
+		return
+	}
+	result, code, message := s.registry.AcceptDataHello(hello, conn)
+	if code != "" {
+		_ = conn.WriteJSONFrame(FrameDATAHELLOERR, 0, DataHelloErrPayload{Type: "DATA_HELLO_ERR", Code: code, Message: message})
+		_ = conn.Close()
+		s.log.Warn("data_channel_rejected", "runner_id", hello.RunnerID, "channel_id", hello.ChannelID, "code", code, "message", message)
+		return
+	}
+	conn.SetWriteErrorHandler(func(err error) {
+		if s.registry.MarkDataChannelLost(result.record, result.channel, "write_failed") && s.registry.ReadyCount() < s.cfg.Runner.MinReadyRunners {
+			go s.requestDispatch(context.Background(), "runner_data_channel_lost")
+		}
+	})
+	if err := conn.WriteJSONFrame(FrameDATAHELLOOK, 0, DataHelloOKPayload{Type: "DATA_HELLO_OK"}); err != nil {
+		s.registry.MarkDataChannelLost(result.record, result.channel, "data_hello_ok_write_failed")
+		return
+	}
+	result.record.mu.Lock()
+	ready := result.record.State == RunnerREADY
+	result.record.mu.Unlock()
+	if ready {
+		s.log.Info("runner_ready", "runner_id", result.record.ID)
+	}
+	s.log.Info("data_channel_connected", "runner_id", result.record.ID, "channel_id", result.channel.ID)
+	reason := s.runnerDataReadLoop(ctx, result.record, result.channel, conn)
+	if reason != "" && s.registry.MarkDataChannelLost(result.record, result.channel, reason) && s.registry.ReadyCount() < s.cfg.Runner.MinReadyRunners {
+		go s.requestDispatch(context.Background(), "runner_data_channel_lost")
 	}
 }
 
@@ -217,86 +290,126 @@ func (s *Server) runnerReadLoop(ctx context.Context, rec *RunnerRecord, conn *Tu
 		case FrameSTATS:
 			s.registry.UpdateHeartbeat(rec)
 		case FrameOPENOK:
-			stream := s.registry.FindStream(rec, frame.StreamID)
-			if stream != nil {
-				stream.OpenOK()
-			}
+			s.handleRunnerDataFrame(rec, frame)
 		case FrameOPENERR:
-			stream := s.registry.FindStream(rec, frame.StreamID)
-			if stream != nil {
-				payload, err := decodeJSONFrame[OpenErrPayload](frame)
-				if err != nil {
-					stream.OpenErr("bad_open_err", "invalid OPEN_ERR payload")
-				} else {
-					stream.OpenErr(payload.Code, payload.Message)
-				}
-			}
+			s.handleRunnerDataFrame(rec, frame)
 		case FrameDATA:
-			stream := s.registry.FindStream(rec, frame.StreamID)
-			if stream == nil {
-				s.log.Debug("stream_data_unknown", "stream_id", frame.StreamID, "runner_id", rec.ID)
-				continue
-			}
-			if err := stream.EnqueueData(frame.Payload); err != nil {
-				s.log.Warn("stream_data_failed", "stream_id", frame.StreamID, "runner_id", rec.ID, "error", err)
-			}
+			s.handleRunnerDataFrame(rec, frame)
 		case FrameCLOSE:
-			stream := s.registry.FindStream(rec, frame.StreamID)
-			if stream != nil {
-				reason := "remote_closed"
-				if payload, err := decodeJSONFrame[ClosePayload](frame); err == nil && payload.Reason != "" {
-					reason = payload.Reason
-				}
-				stream.Close(reason, false)
-			}
+			s.handleRunnerDataFrame(rec, frame)
 		case FrameUDPASSOCOK:
-			assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
-			if assoc != nil {
-				assoc.OpenOK()
-			}
+			s.handleRunnerDataFrame(rec, frame)
 		case FrameUDPERROR:
-			assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
-			if assoc != nil {
-				payload, err := decodeJSONFrame[UDPErrorPayload](frame)
-				if err != nil {
-					if !assoc.IsOpen() {
-						assoc.OpenErr("bad_udp_error", "invalid UDP_ERROR payload")
-					}
-				} else {
-					if assoc.IsOpen() {
-						// After UDP_ASSOC_OK, UDP_ERROR is flow/datagram-level
-						// diagnostics. Keep the association alive; one failed
-						// DNS lookup or send should not drop unrelated UDP flows.
-						s.log.Warn("udp_error", "association_id", frame.StreamID, "runner_id", rec.ID, "code", payload.Code, "message", payload.Message)
-					} else {
-						assoc.OpenErr(payload.Code, payload.Message)
-					}
-				}
-			}
+			s.handleRunnerDataFrame(rec, frame)
 		case FrameUDPDATA:
-			assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
-			if assoc == nil {
-				s.log.Debug("udp_data_unknown", "association_id", frame.StreamID, "runner_id", rec.ID)
-				continue
-			}
-			packet, err := decodeUDPDataPayload(frame.Payload)
-			if err != nil {
-				s.log.Debug("udp_data_bad", "association_id", frame.StreamID, "runner_id", rec.ID, "error", err)
-				continue
-			}
-			if err := assoc.EnqueueRemoteData(packet); err != nil {
-				s.log.Warn("udp_data_failed", "association_id", frame.StreamID, "runner_id", rec.ID, "error", err)
-			}
+			s.handleRunnerDataFrame(rec, frame)
 		case FrameUDPCLOSE:
-			assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
-			if assoc != nil {
-				assoc.Close("runner_closed", false)
-			}
+			s.handleRunnerDataFrame(rec, frame)
 		case FrameGOAWAY:
 			s.registry.MarkDraining(rec, "goaway")
 		default:
 			s.log.Warn("runner_protocol_error", "runner_id", rec.ID, "frame_type", frameTypeName(frame.Type))
 			return "protocol_error"
+		}
+	}
+}
+
+func (s *Server) runnerDataReadLoop(ctx context.Context, rec *RunnerRecord, channel *RunnerDataChannel, conn *TunnelConn) string {
+	for {
+		frame, err := conn.ReadFrame()
+		if err != nil {
+			if ctx.Err() != nil || s.shuttingDown.Load() {
+				return "server_shutdown"
+			}
+			return "data_channel_closed"
+		}
+		switch frame.Type {
+		case FramePING:
+			_ = conn.WriteJSONFrame(FramePONG, 0, PingPayload{Type: "PONG", Now: nowRFC3339()})
+		case FramePONG:
+		case FrameOPENOK, FrameOPENERR, FrameDATA, FrameCLOSE, FrameUDPASSOCOK, FrameUDPERROR, FrameUDPDATA, FrameUDPCLOSE:
+			s.handleRunnerDataFrame(rec, frame)
+		default:
+			s.log.Warn("data_channel_protocol_error", "runner_id", rec.ID, "channel_id", channel.ID, "frame_type", frameTypeName(frame.Type))
+			return "protocol_error"
+		}
+	}
+}
+
+func (s *Server) handleRunnerDataFrame(rec *RunnerRecord, frame Frame) {
+	switch frame.Type {
+	case FrameOPENOK:
+		stream := s.registry.FindStream(rec, frame.StreamID)
+		if stream != nil {
+			stream.OpenOK()
+		}
+	case FrameOPENERR:
+		stream := s.registry.FindStream(rec, frame.StreamID)
+		if stream != nil {
+			payload, err := decodeJSONFrame[OpenErrPayload](frame)
+			if err != nil {
+				stream.OpenErr("bad_open_err", "invalid OPEN_ERR payload")
+			} else {
+				stream.OpenErr(payload.Code, payload.Message)
+			}
+		}
+	case FrameDATA:
+		stream := s.registry.FindStream(rec, frame.StreamID)
+		if stream == nil {
+			s.log.Debug("stream_data_unknown", "stream_id", frame.StreamID, "runner_id", rec.ID)
+			return
+		}
+		if err := stream.EnqueueData(frame.Payload); err != nil {
+			s.log.Warn("stream_data_failed", "stream_id", frame.StreamID, "runner_id", rec.ID, "error", err)
+		}
+	case FrameCLOSE:
+		stream := s.registry.FindStream(rec, frame.StreamID)
+		if stream != nil {
+			reason := "remote_closed"
+			if payload, err := decodeJSONFrame[ClosePayload](frame); err == nil && payload.Reason != "" {
+				reason = payload.Reason
+			}
+			stream.Close(reason, false)
+		}
+	case FrameUDPASSOCOK:
+		assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
+		if assoc != nil {
+			assoc.OpenOK()
+		}
+	case FrameUDPERROR:
+		assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
+		if assoc != nil {
+			payload, err := decodeJSONFrame[UDPErrorPayload](frame)
+			if err != nil {
+				if !assoc.IsOpen() {
+					assoc.OpenErr("bad_udp_error", "invalid UDP_ERROR payload")
+				}
+			} else if assoc.IsOpen() {
+				// After UDP_ASSOC_OK, UDP_ERROR is flow/datagram-level diagnostics.
+				// Keep the association alive; one failed send should not drop other flows.
+				s.log.Warn("udp_error", "association_id", frame.StreamID, "runner_id", rec.ID, "code", payload.Code, "message", payload.Message)
+			} else {
+				assoc.OpenErr(payload.Code, payload.Message)
+			}
+		}
+	case FrameUDPDATA:
+		assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
+		if assoc == nil {
+			s.log.Debug("udp_data_unknown", "association_id", frame.StreamID, "runner_id", rec.ID)
+			return
+		}
+		packet, err := decodeUDPDataPayload(frame.Payload)
+		if err != nil {
+			s.log.Debug("udp_data_bad", "association_id", frame.StreamID, "runner_id", rec.ID, "error", err)
+			return
+		}
+		if err := assoc.EnqueueRemoteData(packet); err != nil {
+			s.log.Warn("udp_data_failed", "association_id", frame.StreamID, "runner_id", rec.ID, "error", err)
+		}
+	case FrameUDPCLOSE:
+		assoc := s.registry.FindUDPAssociation(rec, frame.StreamID)
+		if assoc != nil {
+			assoc.Close("runner_closed", false)
 		}
 	}
 }
@@ -471,6 +584,8 @@ type statusResponse struct {
 	ActiveStreams         int    `json:"active_streams"`
 	ActiveUDPAssociations int    `json:"active_udp_associations"`
 	ActiveUDPFlows        int    `json:"active_udp_flows"`
+	DataChannelsReady     int    `json:"data_channels_ready"`
+	DataChannelsTotal     int    `json:"data_channels_total"`
 	LostRunners           int    `json:"lost_runners"`
 	LastDispatch          string `json:"last_dispatch,omitempty"`
 	LastError             string `json:"last_error"`
@@ -481,6 +596,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	dataReady, dataTotal := s.registry.DataChannelCounts()
 	resp := statusResponse{
 		ServerID:              s.cfg.Server.ID,
 		SocksListen:           s.cfg.Socks.Listen,
@@ -491,6 +607,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		ActiveStreams:         s.registry.ActiveStreamCount(),
 		ActiveUDPAssociations: s.registry.ActiveUDPAssociationCount(),
 		ActiveUDPFlows:        s.registry.ActiveUDPFlowCount(),
+		DataChannelsReady:     dataReady,
+		DataChannelsTotal:     dataTotal,
 		LostRunners:           s.registry.LostCount(),
 		LastError:             s.lastError.Load().(string),
 	}

@@ -46,6 +46,21 @@ type RunnerRecord struct {
 	DrainingAt    time.Time
 	Active        map[uint32]*ServerStream
 	ActiveUDP     map[uint32]*UDPAssociation
+	DataChannels  map[uint32]*RunnerDataChannel
+}
+
+type RunnerDataChannel struct {
+	ID          uint32
+	Conn        *TunnelConn
+	ConnectedAt time.Time
+	LastError   string
+	Active      map[uint32]struct{}
+	ActiveUDP   map[uint32]struct{}
+}
+
+type RunnerRoute struct {
+	Runner  *RunnerRecord
+	Channel *RunnerDataChannel
 }
 
 type RunnerSnapshot struct {
@@ -60,6 +75,8 @@ type RunnerSnapshot struct {
 	DispatchReason string      `json:"dispatch_reason,omitempty"`
 	RunID          string      `json:"run_id,omitempty"`
 	RunAttempt     string      `json:"run_attempt,omitempty"`
+	DataChannels   int         `json:"data_channels"`
+	ReadyChannels  int         `json:"ready_data_channels"`
 }
 
 type RunnerRegistry struct {
@@ -109,6 +126,7 @@ func (r *RunnerRegistry) CreatePending(reason string, generation int, lifetime t
 		State:             RunnerNEW,
 		Active:            make(map[uint32]*ServerStream),
 		ActiveUDP:         make(map[uint32]*UDPAssociation),
+		DataChannels:      make(map[uint32]*RunnerDataChannel),
 	}
 	r.mu.Lock()
 	r.runners[runnerID] = rec
@@ -127,10 +145,12 @@ func (r *RunnerRegistry) MarkDispatched(runnerID string) {
 }
 
 type acceptResult struct {
-	record       *RunnerRecord
-	reconnected  bool
-	superseded   *TunnelConn
-	sessionToken string
+	record           *RunnerRecord
+	reconnected      bool
+	superseded       *TunnelConn
+	sessionToken     string
+	dataChannelCount int
+	minDataChannels  int
 }
 
 func (r *RunnerRegistry) AcceptHello(hello HelloPayload, conn *TunnelConn) (acceptResult, string, string) {
@@ -164,17 +184,19 @@ func (r *RunnerRegistry) AcceptHello(hello HelloPayload, conn *TunnelConn) (acce
 	if featureEnabled(hello.Features, featureUDPAssociate) != featureEnabled(hello.Features, featureUDPData) {
 		return acceptResult{}, "missing_feature", "udp-associate and udp-data must be advertised together"
 	}
+	useDataChannels := r.dataChannelsEnabledForFeatures(hello.Features)
 
 	now := time.Now()
 	r.mu.Lock()
 	rec := r.runners[hello.RunnerID]
 	if rec == nil {
 		rec = &RunnerRecord{
-			ID:         hello.RunnerID,
-			Generation: hello.Generation,
-			State:      RunnerNEW,
-			Active:     make(map[uint32]*ServerStream),
-			ActiveUDP:  make(map[uint32]*UDPAssociation),
+			ID:           hello.RunnerID,
+			Generation:   hello.Generation,
+			State:        RunnerNEW,
+			Active:       make(map[uint32]*ServerStream),
+			ActiveUDP:    make(map[uint32]*UDPAssociation),
+			DataChannels: make(map[uint32]*RunnerDataChannel),
 		}
 		r.runners[hello.RunnerID] = rec
 	}
@@ -213,10 +235,15 @@ func (r *RunnerRegistry) AcceptHello(hello HelloPayload, conn *TunnelConn) (acce
 	for _, assoc := range rec.ActiveUDP {
 		oldUDP = append(oldUDP, assoc)
 	}
+	oldChannels := make([]*RunnerDataChannel, 0, len(rec.DataChannels))
+	for _, channel := range rec.DataChannels {
+		oldChannels = append(oldChannels, channel)
+	}
 	// Reconnect keeps runner identity but does not migrate live TCP streams or
 	// UDP associations; old IDs must not be reused after the tunnel changes.
 	rec.Active = make(map[uint32]*ServerStream)
 	rec.ActiveUDP = make(map[uint32]*UDPAssociation)
+	rec.DataChannels = make(map[uint32]*RunnerDataChannel)
 
 	startedAt := now
 	if hello.StartedAt != "" {
@@ -239,7 +266,16 @@ func (r *RunnerRegistry) AcceptHello(hello HelloPayload, conn *TunnelConn) (acce
 	rec.StartedAt = startedAt
 	rec.LastHeartbeat = now
 	rec.LostAt = time.Time{}
-	rec.State = r.readyStateForAgeLocked(rec, now)
+	dataChannelCount := 0
+	minDataChannels := 0
+	if useDataChannels {
+		dataChannelCount = r.configuredDataChannelCount()
+		minDataChannels = r.configuredMinDataChannels()
+		rec.State = RunnerCONNECTING
+		rec.ConnectDeadline = now.Add(r.connectDeadline())
+	} else {
+		rec.State = r.readyStateForAgeLocked(rec, now)
+	}
 
 	go func() {
 		// Close outside rec.mu: stream.Close re-enters the registry and the old
@@ -250,12 +286,122 @@ func (r *RunnerRegistry) AcceptHello(hello HelloPayload, conn *TunnelConn) (acce
 		for _, assoc := range oldUDP {
 			assoc.Close("runner_reconnected", false)
 		}
+		for _, channel := range oldChannels {
+			if channel.Conn != nil {
+				_ = channel.Conn.Close()
+			}
+		}
 		if superseded != nil {
 			_ = superseded.Close()
 		}
 	}()
 
-	return acceptResult{record: rec, reconnected: reconnected, superseded: superseded, sessionToken: sessionToken}, "", ""
+	return acceptResult{
+		record:           rec,
+		reconnected:      reconnected,
+		superseded:       superseded,
+		sessionToken:     sessionToken,
+		dataChannelCount: dataChannelCount,
+		minDataChannels:  minDataChannels,
+	}, "", ""
+}
+
+type acceptDataResult struct {
+	record     *RunnerRecord
+	channel    *RunnerDataChannel
+	superseded *TunnelConn
+}
+
+func (r *RunnerRegistry) AcceptDataHello(hello DataHelloPayload, conn *TunnelConn) (acceptDataResult, string, string) {
+	if hello.ProtocolVersion != protocolVersion {
+		return acceptDataResult{}, "unsupported_protocol", "data channel protocol_version is unsupported"
+	}
+	if hello.RunnerID == "" || hello.ChannelID == 0 {
+		return acceptDataResult{}, "bad_identity", "runner_id and channel_id are required"
+	}
+	if hello.ServerID != "" && hello.ServerID != r.cfg.Server.ID {
+		return acceptDataResult{}, "bad_server_id", "data channel server_id does not match configured server"
+	}
+
+	r.mu.RLock()
+	rec := r.runners[hello.RunnerID]
+	r.mu.RUnlock()
+	if rec == nil {
+		return acceptDataResult{}, "unknown_runner", "runner is not registered"
+	}
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.State == RunnerREVOKED {
+		return acceptDataResult{}, "revoked_runner", "runner is revoked"
+	}
+	if rec.State == RunnerDEAD || rec.State == RunnerEXPIRED || rec.State == RunnerLOST {
+		return acceptDataResult{}, "dead_runner", "runner is not accepting data channels"
+	}
+	if rec.Conn == nil {
+		return acceptDataResult{}, "control_unavailable", "runner control channel is not connected"
+	}
+	if rec.Generation != 0 && hello.Generation != 0 && rec.Generation != hello.Generation {
+		return acceptDataResult{}, "bad_generation", "runner generation does not match"
+	}
+	if !r.dataChannelsEnabledForFeatures(rec.Hello.Features) {
+		return acceptDataResult{}, "unsupported_protocol", "runner did not negotiate data channels"
+	}
+	if int(hello.ChannelID) > r.configuredDataChannelCount() {
+		return acceptDataResult{}, "bad_channel", "channel_id exceeds configured data channel count"
+	}
+	if !r.acceptSessionTokenLocked(rec, hello.TokenID, time.Now()) {
+		return acceptDataResult{}, "bad_token", "data channel token is invalid or expired"
+	}
+	if rec.DataChannels == nil {
+		rec.DataChannels = make(map[uint32]*RunnerDataChannel)
+	}
+	old := rec.DataChannels[hello.ChannelID]
+	channel := &RunnerDataChannel{
+		ID:          hello.ChannelID,
+		Conn:        conn,
+		ConnectedAt: time.Now(),
+		Active:      make(map[uint32]struct{}),
+		ActiveUDP:   make(map[uint32]struct{}),
+	}
+	rec.DataChannels[hello.ChannelID] = channel
+	if rec.State == RunnerCONNECTING && r.readyDataChannelCountLocked(rec) >= r.configuredMinDataChannels() {
+		rec.State = r.readyStateForAgeLocked(rec, time.Now())
+	}
+	if rec.State == RunnerREADY || rec.State == RunnerDRAINING {
+		rec.ConnectDeadline = time.Time{}
+	}
+
+	var oldConn *TunnelConn
+	oldStreams := make([]*ServerStream, 0)
+	oldUDP := make([]*UDPAssociation, 0)
+	if old != nil {
+		oldConn = old.Conn
+		for streamID := range old.Active {
+			if stream := rec.Active[streamID]; stream != nil {
+				oldStreams = append(oldStreams, stream)
+			}
+		}
+		for assocID := range old.ActiveUDP {
+			if assoc := rec.ActiveUDP[assocID]; assoc != nil {
+				oldUDP = append(oldUDP, assoc)
+			}
+		}
+	}
+
+	go func() {
+		for _, stream := range oldStreams {
+			stream.Close("data_channel_superseded", false)
+		}
+		for _, assoc := range oldUDP {
+			assoc.Close("data_channel_superseded", false)
+		}
+		if oldConn != nil {
+			_ = oldConn.Close()
+		}
+	}()
+
+	return acceptDataResult{record: rec, channel: channel, superseded: oldConn}, "", ""
 }
 
 // acceptTokenLocked enforces the two-step credential model:
@@ -286,6 +432,53 @@ func (r *RunnerRegistry) acceptTokenLocked(rec *RunnerRecord, hello HelloPayload
 	return "", "", false
 }
 
+func (r *RunnerRegistry) acceptSessionTokenLocked(rec *RunnerRecord, token string, now time.Time) bool {
+	if token == "" || rec.SessionTokenHash == "" || now.After(rec.SessionTokenExpiresAt) {
+		return false
+	}
+	return constantTimeStringEqual(hashToken(token), rec.SessionTokenHash)
+}
+
+func (r *RunnerRegistry) dataChannelsEnabledForFeatures(features []string) bool {
+	return r.configuredDataChannelCount() > 0 && featureEnabled(features, featureMultiDataChannel)
+}
+
+func (r *RunnerRegistry) configuredDataChannelCount() int {
+	if r.cfg.Runner.DataChannels < 0 {
+		return 0
+	}
+	return r.cfg.Runner.DataChannels
+}
+
+func (r *RunnerRegistry) configuredMinDataChannels() int {
+	count := r.configuredDataChannelCount()
+	if count == 0 {
+		return 0
+	}
+	min := r.cfg.Runner.MinDataChannels
+	if min <= 0 {
+		min = 1
+	}
+	if min > count {
+		min = count
+	}
+	return min
+}
+
+func (r *RunnerRegistry) connectDeadline() time.Duration {
+	if r.cfg.Runner.ConnectDeadline.Duration > 0 {
+		return r.cfg.Runner.ConnectDeadline.Duration
+	}
+	return 5 * time.Minute
+}
+
+func (r *RunnerRegistry) dataChannelQueueFrames() int {
+	if r.cfg.Tunnel.DataOutboundQueueFrames > 0 {
+		return r.cfg.Tunnel.DataOutboundQueueFrames
+	}
+	return r.cfg.Tunnel.OutboundQueueFrames
+}
+
 func (r *RunnerRegistry) readyStateForAgeLocked(rec *RunnerRecord, now time.Time) RunnerState {
 	if rec.StartedAt.IsZero() {
 		return RunnerREADY
@@ -307,19 +500,27 @@ func (r *RunnerRegistry) SelectRunner() *RunnerRecord {
 }
 
 func (r *RunnerRegistry) SelectRunnerForFeatures(features ...string) *RunnerRecord {
-	if best := r.selectRunner(false, features); best != nil {
-		return best
-	}
-	if r.cfg.Runner.EmergencyUseDraining {
-		return r.selectRunner(true, features)
+	if best := r.SelectRouteForFeatures(features...); best != nil {
+		return best.Runner
 	}
 	return nil
 }
 
-func (r *RunnerRegistry) selectRunner(includeDraining bool, features []string) *RunnerRecord {
+func (r *RunnerRegistry) SelectRouteForFeatures(features ...string) *RunnerRoute {
+	if best := r.selectRoute(false, features); best != nil {
+		return best
+	}
+	if r.cfg.Runner.EmergencyUseDraining {
+		return r.selectRoute(true, features)
+	}
+	return nil
+}
+
+func (r *RunnerRegistry) selectRoute(includeDraining bool, features []string) *RunnerRoute {
 	now := time.Now()
-	var best *RunnerRecord
+	var best *RunnerRoute
 	bestActive := 0
+	bestBacklog := 0
 	var bestStarted time.Time
 
 	r.mu.RLock()
@@ -332,6 +533,7 @@ func (r *RunnerRegistry) selectRunner(includeDraining bool, features []string) *
 		started := rec.StartedAt
 		conn := rec.Conn
 		hasFeatures := featuresEnabled(rec.Hello.Features, features)
+		usesDataChannels := r.dataChannelsEnabledForFeatures(rec.Hello.Features)
 		tooOld := false
 		tooCloseToStop := false
 		if !started.IsZero() && r.cfg.Runner.ExpectedLifetime.Duration > 0 && r.cfg.Runner.DrainBefore.Duration > 0 {
@@ -347,17 +549,56 @@ func (r *RunnerRegistry) selectRunner(includeDraining bool, features []string) *
 			// hard-stop window.
 			eligible = hasFeatures && state == RunnerDRAINING && heartbeatAlive && conn != nil && active < r.cfg.Runner.MaxStreamsPerRunner && !tooCloseToStop
 		}
+		var channel *RunnerDataChannel
+		channelBacklog := active
+		if eligible && usesDataChannels {
+			channel = r.bestDataChannelLocked(rec)
+			eligible = channel != nil && r.readyDataChannelCountLocked(rec) >= r.configuredMinDataChannels()
+			if eligible {
+				channelBacklog = len(channel.Active) + len(channel.ActiveUDP)
+			}
+		}
 		rec.mu.Unlock()
 		if !eligible {
 			continue
 		}
-		if best == nil || active < bestActive || (active == bestActive && started.After(bestStarted)) {
-			best = rec
+		if best == nil ||
+			channelBacklog < bestBacklog ||
+			(channelBacklog == bestBacklog && active < bestActive) ||
+			(channelBacklog == bestBacklog && active == bestActive && started.After(bestStarted)) {
+			best = &RunnerRoute{Runner: rec, Channel: channel}
 			bestActive = active
+			bestBacklog = channelBacklog
 			bestStarted = started
 		}
 	}
 	return best
+}
+
+func (r *RunnerRegistry) bestDataChannelLocked(rec *RunnerRecord) *RunnerDataChannel {
+	var best *RunnerDataChannel
+	bestLoad := 0
+	for _, channel := range rec.DataChannels {
+		if channel == nil || channel.Conn == nil {
+			continue
+		}
+		load := len(channel.Active) + len(channel.ActiveUDP)
+		if best == nil || load < bestLoad || (load == bestLoad && channel.ConnectedAt.Before(best.ConnectedAt)) {
+			best = channel
+			bestLoad = load
+		}
+	}
+	return best
+}
+
+func (r *RunnerRegistry) readyDataChannelCountLocked(rec *RunnerRecord) int {
+	count := 0
+	for _, channel := range rec.DataChannels {
+		if channel != nil && channel.Conn != nil {
+			count++
+		}
+	}
+	return count
 }
 
 func (r *RunnerRegistry) AddStream(rec *RunnerRecord, stream *ServerStream) error {
@@ -369,9 +610,17 @@ func (r *RunnerRegistry) AddStream(rec *RunnerRecord, stream *ServerStream) erro
 	if rec.ActiveUDP == nil {
 		rec.ActiveUDP = make(map[uint32]*UDPAssociation)
 	}
+	if rec.DataChannels == nil {
+		rec.DataChannels = make(map[uint32]*RunnerDataChannel)
+	}
 	now := time.Now()
 	if rec.Conn == nil {
 		return fmt.Errorf("runner has no tunnel")
+	}
+	if r.dataChannelsEnabledForFeatures(rec.Hello.Features) {
+		if stream.Channel == nil || rec.DataChannels[stream.Channel.ID] != stream.Channel || stream.Channel.Conn == nil {
+			return fmt.Errorf("runner data channel is unavailable")
+		}
 	}
 	if rec.State != RunnerREADY {
 		if !(r.cfg.Runner.EmergencyUseDraining && rec.State == RunnerDRAINING) {
@@ -390,12 +639,22 @@ func (r *RunnerRegistry) AddStream(rec *RunnerRecord, stream *ServerStream) erro
 		return fmt.Errorf("runner max streams reached")
 	}
 	rec.Active[stream.ID] = stream
+	if stream.Channel != nil {
+		if stream.Channel.Active == nil {
+			stream.Channel.Active = make(map[uint32]struct{})
+		}
+		stream.Channel.Active[stream.ID] = struct{}{}
+	}
 	return nil
 }
 
 func (r *RunnerRegistry) RemoveStream(rec *RunnerRecord, streamID uint32) {
 	rec.mu.Lock()
+	stream := rec.Active[streamID]
 	delete(rec.Active, streamID)
+	if stream != nil && stream.Channel != nil {
+		delete(stream.Channel.Active, streamID)
+	}
 	rec.mu.Unlock()
 }
 
@@ -414,9 +673,17 @@ func (r *RunnerRegistry) AddUDPAssociation(rec *RunnerRecord, assoc *UDPAssociat
 	if rec.ActiveUDP == nil {
 		rec.ActiveUDP = make(map[uint32]*UDPAssociation)
 	}
+	if rec.DataChannels == nil {
+		rec.DataChannels = make(map[uint32]*RunnerDataChannel)
+	}
 	now := time.Now()
 	if rec.Conn == nil {
 		return fmt.Errorf("runner has no tunnel")
+	}
+	if r.dataChannelsEnabledForFeatures(rec.Hello.Features) {
+		if assoc.Channel == nil || rec.DataChannels[assoc.Channel.ID] != assoc.Channel || assoc.Channel.Conn == nil {
+			return fmt.Errorf("runner data channel is unavailable")
+		}
 	}
 	if rec.State != RunnerREADY {
 		if !(r.cfg.Runner.EmergencyUseDraining && rec.State == RunnerDRAINING) {
@@ -435,12 +702,22 @@ func (r *RunnerRegistry) AddUDPAssociation(rec *RunnerRecord, assoc *UDPAssociat
 		return fmt.Errorf("runner max streams reached")
 	}
 	rec.ActiveUDP[assoc.ID] = assoc
+	if assoc.Channel != nil {
+		if assoc.Channel.ActiveUDP == nil {
+			assoc.Channel.ActiveUDP = make(map[uint32]struct{})
+		}
+		assoc.Channel.ActiveUDP[assoc.ID] = struct{}{}
+	}
 	return nil
 }
 
 func (r *RunnerRegistry) RemoveUDPAssociation(rec *RunnerRecord, assocID uint32) {
 	rec.mu.Lock()
+	assoc := rec.ActiveUDP[assocID]
 	delete(rec.ActiveUDP, assocID)
+	if assoc != nil && assoc.Channel != nil {
+		delete(assoc.Channel.ActiveUDP, assocID)
+	}
 	rec.mu.Unlock()
 }
 
@@ -460,12 +737,37 @@ func (r *RunnerRegistry) SendFrame(rec *RunnerRecord, frame Frame) error {
 	return conn.WriteFrame(frame)
 }
 
+func (r *RunnerRegistry) SendDataFrame(rec *RunnerRecord, channel *RunnerDataChannel, frame Frame) error {
+	if channel == nil {
+		return r.SendFrame(rec, frame)
+	}
+	rec.mu.Lock()
+	current := rec.DataChannels[channel.ID]
+	var conn *TunnelConn
+	if current == channel {
+		conn = channel.Conn
+	}
+	rec.mu.Unlock()
+	if conn == nil {
+		return fmt.Errorf("runner data channel is unavailable")
+	}
+	return conn.WriteFrame(frame)
+}
+
 func (r *RunnerRegistry) SendJSONFrame(rec *RunnerRecord, frameType FrameType, streamID uint32, payload any) error {
 	data, err := jsonPayload(payload)
 	if err != nil {
 		return err
 	}
 	return r.SendFrame(rec, Frame{Type: frameType, StreamID: streamID, Payload: data})
+}
+
+func (r *RunnerRegistry) SendDataJSONFrame(rec *RunnerRecord, channel *RunnerDataChannel, frameType FrameType, streamID uint32, payload any) error {
+	data, err := jsonPayload(payload)
+	if err != nil {
+		return err
+	}
+	return r.SendDataFrame(rec, channel, Frame{Type: frameType, StreamID: streamID, Payload: data})
 }
 
 func (r *RunnerRegistry) UpdateHeartbeat(rec *RunnerRecord) {
@@ -496,6 +798,56 @@ func (r *RunnerRegistry) MarkLostIfConn(rec *RunnerRecord, conn *TunnelConn, rea
 	return r.markLost(rec, conn, reason)
 }
 
+func (r *RunnerRegistry) MarkDataChannelLost(rec *RunnerRecord, channel *RunnerDataChannel, reason string) bool {
+	if rec == nil || channel == nil {
+		return false
+	}
+	rec.mu.Lock()
+	current := rec.DataChannels[channel.ID]
+	if current != channel {
+		rec.mu.Unlock()
+		return false
+	}
+	streams := make([]*ServerStream, 0, len(channel.Active))
+	for streamID := range channel.Active {
+		if stream := rec.Active[streamID]; stream != nil {
+			streams = append(streams, stream)
+		}
+	}
+	udpAssocs := make([]*UDPAssociation, 0, len(channel.ActiveUDP))
+	for assocID := range channel.ActiveUDP {
+		if assoc := rec.ActiveUDP[assocID]; assoc != nil {
+			udpAssocs = append(udpAssocs, assoc)
+		}
+	}
+	conn := channel.Conn
+	channel.Conn = nil
+	channel.LastError = reason
+	delete(rec.DataChannels, channel.ID)
+	if rec.State == RunnerREADY && r.dataChannelsEnabledForFeatures(rec.Hello.Features) && r.readyDataChannelCountLocked(rec) < r.configuredMinDataChannels() {
+		rec.State = RunnerCONNECTING
+		rec.ConnectDeadline = time.Now().Add(r.cfg.Runner.ReconnectGrace.Duration)
+		if r.cfg.Runner.ReconnectGrace.Duration <= 0 {
+			rec.ConnectDeadline = time.Now().Add(r.connectDeadline())
+		}
+	}
+	active := len(streams)
+	activeUDP := len(udpAssocs)
+	rec.mu.Unlock()
+
+	if conn != nil {
+		_ = conn.Close()
+	}
+	for _, stream := range streams {
+		stream.Close("data_channel_lost", false)
+	}
+	for _, assoc := range udpAssocs {
+		assoc.Close("data_channel_lost", false)
+	}
+	r.log.Warn("data_channel_lost", "runner_id", rec.ID, "channel_id", channel.ID, "reason", reason, "active_streams", active, "active_udp_associations", activeUDP)
+	return true
+}
+
 func (r *RunnerRegistry) markLost(rec *RunnerRecord, expectedConn *TunnelConn, reason string) bool {
 	rec.mu.Lock()
 	if rec.State == RunnerDEAD || rec.State == RunnerEXPIRED || rec.State == RunnerREVOKED || rec.State == RunnerLOST {
@@ -518,10 +870,15 @@ func (r *RunnerRegistry) markLost(rec *RunnerRecord, expectedConn *TunnelConn, r
 	for _, assoc := range rec.ActiveUDP {
 		udpAssocs = append(udpAssocs, assoc)
 	}
+	dataChannels := make([]*RunnerDataChannel, 0, len(rec.DataChannels))
+	for _, channel := range rec.DataChannels {
+		dataChannels = append(dataChannels, channel)
+	}
 	// Detach all streams under the runner lock, then close them after unlock.
 	// That keeps active_streams accounting single-shot and avoids lock recursion.
 	rec.Active = make(map[uint32]*ServerStream)
 	rec.ActiveUDP = make(map[uint32]*UDPAssociation)
+	rec.DataChannels = make(map[uint32]*RunnerDataChannel)
 	conn := rec.Conn
 	rec.Conn = nil
 	rec.State = RunnerLOST
@@ -536,6 +893,11 @@ func (r *RunnerRegistry) markLost(rec *RunnerRecord, expectedConn *TunnelConn, r
 	}
 	for _, assoc := range udpAssocs {
 		assoc.Close("runner_lost", false)
+	}
+	for _, channel := range dataChannels {
+		if channel.Conn != nil {
+			_ = channel.Conn.Close()
+		}
 	}
 	r.log.Warn("runner_lost", "runner_id", rec.ID, "reason", reason, "active_streams", active, "active_udp_associations", activeUDP)
 	return true
@@ -555,8 +917,13 @@ func (r *RunnerRegistry) MarkDead(rec *RunnerRecord, reason string) {
 	for _, assoc := range rec.ActiveUDP {
 		udpAssocs = append(udpAssocs, assoc)
 	}
+	dataChannels := make([]*RunnerDataChannel, 0, len(rec.DataChannels))
+	for _, channel := range rec.DataChannels {
+		dataChannels = append(dataChannels, channel)
+	}
 	rec.Active = make(map[uint32]*ServerStream)
 	rec.ActiveUDP = make(map[uint32]*UDPAssociation)
+	rec.DataChannels = make(map[uint32]*RunnerDataChannel)
 	conn := rec.Conn
 	rec.Conn = nil
 	rec.State = RunnerDEAD
@@ -570,6 +937,11 @@ func (r *RunnerRegistry) MarkDead(rec *RunnerRecord, reason string) {
 	}
 	for _, assoc := range udpAssocs {
 		assoc.Close("runner_dead", false)
+	}
+	for _, channel := range dataChannels {
+		if channel.Conn != nil {
+			_ = channel.Conn.Close()
+		}
 	}
 	r.log.Warn("runner_dead", "runner_id", rec.ID, "reason", reason)
 }
@@ -590,8 +962,13 @@ func (r *RunnerRegistry) MarkExpired(rec *RunnerRecord) {
 	for _, assoc := range rec.ActiveUDP {
 		udpAssocs = append(udpAssocs, assoc)
 	}
+	dataChannels := make([]*RunnerDataChannel, 0, len(rec.DataChannels))
+	for _, channel := range rec.DataChannels {
+		dataChannels = append(dataChannels, channel)
+	}
 	rec.Active = make(map[uint32]*ServerStream)
 	rec.ActiveUDP = make(map[uint32]*UDPAssociation)
+	rec.DataChannels = make(map[uint32]*RunnerDataChannel)
 	conn := rec.Conn
 	rec.Conn = nil
 	rec.State = RunnerEXPIRED
@@ -605,6 +982,11 @@ func (r *RunnerRegistry) MarkExpired(rec *RunnerRecord) {
 	}
 	for _, assoc := range udpAssocs {
 		assoc.Close("runner_expired", false)
+	}
+	for _, channel := range dataChannels {
+		if channel.Conn != nil {
+			_ = channel.Conn.Close()
+		}
 	}
 	r.log.Warn("runner_expired", "runner_id", rec.ID, "active_streams", active, "active_udp_associations", activeUDP, "replacement_ready", r.ReadyCount() > 0)
 }
@@ -623,8 +1005,13 @@ func (r *RunnerRegistry) Revoke(runnerID string) bool {
 	for _, assoc := range rec.ActiveUDP {
 		udpAssocs = append(udpAssocs, assoc)
 	}
+	dataChannels := make([]*RunnerDataChannel, 0, len(rec.DataChannels))
+	for _, channel := range rec.DataChannels {
+		dataChannels = append(dataChannels, channel)
+	}
 	rec.Active = make(map[uint32]*ServerStream)
 	rec.ActiveUDP = make(map[uint32]*UDPAssociation)
+	rec.DataChannels = make(map[uint32]*RunnerDataChannel)
 	conn := rec.Conn
 	rec.Conn = nil
 	rec.State = RunnerREVOKED
@@ -637,6 +1024,11 @@ func (r *RunnerRegistry) Revoke(runnerID string) bool {
 	}
 	for _, assoc := range udpAssocs {
 		assoc.Close("runner_revoked", false)
+	}
+	for _, channel := range dataChannels {
+		if channel.Conn != nil {
+			_ = channel.Conn.Close()
+		}
 	}
 	r.log.Warn("runner_revoked", "runner_id", runnerID)
 	return true
@@ -663,6 +1055,8 @@ func (r *RunnerRegistry) Snapshots() []RunnerSnapshot {
 			DispatchReason: rec.DispatchReason,
 			RunID:          rec.Hello.RunID,
 			RunAttempt:     rec.Hello.RunAttempt,
+			DataChannels:   len(rec.DataChannels),
+			ReadyChannels:  r.readyDataChannelCountLocked(rec),
 		}
 		if !rec.LastHeartbeat.IsZero() {
 			s.LastHeartbeat = rec.LastHeartbeat.UTC().Format(time.RFC3339)
@@ -680,7 +1074,17 @@ func (r *RunnerRegistry) Snapshots() []RunnerSnapshot {
 }
 
 func (r *RunnerRegistry) ReadyCount() int {
-	return r.countState(RunnerREADY)
+	count := 0
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, rec := range r.runners {
+		rec.mu.Lock()
+		if rec.State == RunnerREADY && r.recordHasRequiredDataChannelsLocked(rec) {
+			count++
+		}
+		rec.mu.Unlock()
+	}
+	return count
 }
 
 func (r *RunnerRegistry) DrainingCount() int {
@@ -759,6 +1163,25 @@ func (r *RunnerRegistry) countState(state RunnerState) int {
 		rec.mu.Unlock()
 	}
 	return count
+}
+
+func (r *RunnerRegistry) recordHasRequiredDataChannelsLocked(rec *RunnerRecord) bool {
+	if !r.dataChannelsEnabledForFeatures(rec.Hello.Features) {
+		return true
+	}
+	return r.readyDataChannelCountLocked(rec) >= r.configuredMinDataChannels()
+}
+
+func (r *RunnerRegistry) DataChannelCounts() (ready int, total int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, rec := range r.runners {
+		rec.mu.Lock()
+		total += len(rec.DataChannels)
+		ready += r.readyDataChannelCountLocked(rec)
+		rec.mu.Unlock()
+	}
+	return ready, total
 }
 
 func (r *RunnerRegistry) ForEach(fn func(*RunnerRecord)) {

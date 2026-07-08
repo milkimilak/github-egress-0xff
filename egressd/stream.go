@@ -18,10 +18,11 @@ type openResult struct {
 }
 
 type ServerStream struct {
-	ID     uint32
-	server *Server
-	runner *RunnerRecord
-	client net.Conn
+	ID      uint32
+	server  *Server
+	runner  *RunnerRecord
+	Channel *RunnerDataChannel
+	client  net.Conn
 
 	openCh    chan openResult
 	toClient  chan []byte
@@ -33,15 +34,20 @@ type ServerStream struct {
 	opened   atomic.Bool
 }
 
-func NewServerStream(server *Server, runner *RunnerRecord, client net.Conn, streamID uint32) *ServerStream {
+func NewServerStream(server *Server, runner *RunnerRecord, client net.Conn, streamID uint32, channel ...*RunnerDataChannel) *ServerStream {
 	bufferChunks := server.cfg.Limits.PerStreamBuffer / streamChunkSize
 	if bufferChunks < 1 {
 		bufferChunks = 1
+	}
+	var dataChannel *RunnerDataChannel
+	if len(channel) > 0 {
+		dataChannel = channel[0]
 	}
 	s := &ServerStream{
 		ID:       streamID,
 		server:   server,
 		runner:   runner,
+		Channel:  dataChannel,
 		client:   client,
 		openCh:   make(chan openResult, 1),
 		toClient: make(chan []byte, bufferChunks),
@@ -152,7 +158,7 @@ func (s *ServerStream) PumpClientToRunner() {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
 			s.bytesIn.Add(int64(n))
-			if err := s.server.registry.SendFrame(s.runner, Frame{Type: FrameDATA, StreamID: s.ID, Payload: chunk}); err != nil {
+			if err := s.server.registry.SendDataFrame(s.runner, s.Channel, Frame{Type: FrameDATA, StreamID: s.ID, Payload: chunk}); err != nil {
 				s.Close("runner_write_failed", false)
 				return
 			}
@@ -177,7 +183,7 @@ func (s *ServerStream) Close(reason string, sendClose bool) {
 		close(s.done)
 		s.server.registry.RemoveStream(s.runner, s.ID)
 		if sendClose {
-			_ = s.server.registry.SendJSONFrame(s.runner, FrameCLOSE, s.ID, ClosePayload{Type: "CLOSE", Reason: reason})
+			_ = s.server.registry.SendDataJSONFrame(s.runner, s.Channel, FrameCLOSE, s.ID, ClosePayload{Type: "CLOSE", Reason: reason})
 		}
 		_ = s.client.Close()
 		s.setOpenResult(openResult{ok: false, code: "closed", message: reason})
@@ -198,7 +204,7 @@ func (s *ServerStream) finishBeforeSocksReply(reason string, sendClose bool) {
 		close(s.done)
 		s.server.registry.RemoveStream(s.runner, s.ID)
 		if sendClose {
-			_ = s.server.registry.SendJSONFrame(s.runner, FrameCLOSE, s.ID, ClosePayload{Type: "CLOSE", Reason: reason})
+			_ = s.server.registry.SendDataJSONFrame(s.runner, s.Channel, FrameCLOSE, s.ID, ClosePayload{Type: "CLOSE", Reason: reason})
 		}
 		s.setOpenResult(openResult{ok: false, code: "closed", message: reason})
 		s.server.log.Info("stream_close",
