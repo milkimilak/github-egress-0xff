@@ -304,8 +304,7 @@ func (g *GitHubClient) Dispatch(ctx context.Context, registry *RunnerRegistry, r
 		return err
 	}
 	body := map[string]any{
-		"ref":                g.cfg.GitHub.Ref,
-		"return_run_details": true,
+		"ref": g.cfg.GitHub.Ref,
 		"inputs": map[string]string{
 			"generation":   fmt.Sprint(generation),
 			"reason":       reason,

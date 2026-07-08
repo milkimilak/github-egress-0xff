@@ -46,7 +46,6 @@ Request body:
 ```json
 {
   "ref": "main",
-  "return_run_details": true,
   "inputs": {
     "generation": "42",
     "reason": "startup",
@@ -59,9 +58,8 @@ Request body:
 ```
 
 The client treats `200 OK` and `204 No Content` as successful dispatch
-responses. Current GitHub REST API documentation allows a `200 OK` response with
-run metadata when run details are requested; older behavior returned `204 No
-Content`.
+responses. Current GitHub REST API documentation returns `200 OK` with run
+metadata for this endpoint; older API behavior returned `204 No Content`.
 
 ## Workflow Example
 
