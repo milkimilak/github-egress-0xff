@@ -129,7 +129,7 @@ API. The workflow starts `egressd runner`, which connects back to the server.
 Minimal server command:
 
 ```sh
-export GITHUB_PAT=ghp_xxx
+export GITHUB_PAT=<github-token>
 ./egressd server --config ./egressd.yaml
 ```
 

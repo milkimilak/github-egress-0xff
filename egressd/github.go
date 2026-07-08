@@ -131,8 +131,8 @@ func (g *GitHubClient) Preflight(ctx context.Context) error {
 	if !strings.Contains(content, "egressd runner") {
 		return fmt.Errorf("workflow does not appear to run egressd runner")
 	}
-	if strings.Contains(content, "runner_token") && !strings.Contains(content, "add-mask") {
-		return fmt.Errorf("workflow passes runner_token but does not mask token-bearing inputs")
+	if strings.Contains(content, "runner_token") && !workflowMasksRunnerInputsSafely(content) {
+		return fmt.Errorf("workflow passes runner_token but does not safely mask token-bearing inputs")
 	}
 	if g.cfg.GitHub.CancelStaleRunsOnStart && !hasServerScopedRunName(content) {
 		return fmt.Errorf("github.cancel_stale_runs_on_start requires workflow run-name with server_id and runner_id")
@@ -589,6 +589,45 @@ func hasServerScopedRunName(content string) bool {
 		strings.Contains(content, "egress-runner") &&
 		strings.Contains(content, "inputs.server_id") &&
 		strings.Contains(content, "inputs.runner_id")
+}
+
+func workflowMasksRunnerInputsSafely(content string) bool {
+	block := workflowStepBlock(content, "Mask runner inputs")
+	if block == "" || !strings.Contains(block, "add-mask") || !strings.Contains(block, "GITHUB_EVENT_PATH") {
+		return false
+	}
+	// GitHub prints a step's `env:` block before the script runs. Passing
+	// workflow_dispatch inputs into the masking step through env therefore leaks
+	// the values into public logs before add-mask can take effect.
+	if strings.Contains(block, "inputs.runner_token") ||
+		strings.Contains(block, "inputs.target_url") ||
+		strings.Contains(block, "RUNNER_TOKEN:") ||
+		strings.Contains(block, "TARGET_URL:") {
+		return false
+	}
+	return true
+}
+
+func workflowStepBlock(content, stepName string) string {
+	lines := strings.Split(content, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.Contains(line, "name: "+stepName) || strings.Contains(line, `name: "`+stepName+`"`) || strings.Contains(line, `name: '`+stepName+`'`) {
+			start = i
+			break
+		}
+	}
+	if start == -1 {
+		return ""
+	}
+	end := len(lines)
+	for i := start + 1; i < len(lines); i++ {
+		if strings.Contains(lines[i], "- name:") {
+			end = i
+			break
+		}
+	}
+	return strings.Join(lines[start:end], "\n")
 }
 
 func pathEscape(value string) string {

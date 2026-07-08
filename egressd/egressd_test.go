@@ -769,6 +769,51 @@ func TestWorkflowDispatchSuccessStatuses(t *testing.T) {
 	}
 }
 
+func TestWorkflowMaskPreflightRejectsEnvLeak(t *testing.T) {
+	unsafe := `
+jobs:
+  egress-runner:
+    steps:
+      - name: Mask runner inputs
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RUNNER_TOKEN: ${{ inputs.runner_token }}
+        run: |
+          echo "::add-mask::$TARGET_URL"
+          echo "::add-mask::$RUNNER_TOKEN"
+      - name: Run egressd runner
+        run: ./egressd runner
+`
+	if workflowMasksRunnerInputsSafely(unsafe) {
+		t.Fatalf("mask step that receives token-bearing inputs through env must be rejected")
+	}
+
+	safe := `
+jobs:
+  egress-runner:
+    steps:
+      - name: Mask runner inputs
+        run: |
+          python3 - <<'PY'
+          import json, os
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
+              inputs = json.load(fh).get("inputs", {})
+          for name in ("target_url", "runner_token"):
+              value = inputs.get(name, "")
+              if value:
+                  print(f"::add-mask::{value}", flush=True)
+          PY
+      - name: Run egressd runner
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RUNNER_TOKEN: ${{ inputs.runner_token }}
+        run: ./egressd runner
+`
+	if !workflowMasksRunnerInputsSafely(safe) {
+		t.Fatalf("mask step that reads inputs from GITHUB_EVENT_PATH should be accepted")
+	}
+}
+
 func TestPublicSocksWithoutAuthForbidden(t *testing.T) {
 	cfg := testConfig()
 	cfg.Socks.Listen = "0.0.0.0:1080"
