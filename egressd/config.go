@@ -106,7 +106,11 @@ type GitHubConfig struct {
 	DispatchBackoffMax Duration `yaml:"dispatch_backoff_max"`
 	MaxQueuedRuns      int      `yaml:"max_queued_runs"`
 	MaxInProgressRuns  int      `yaml:"max_in_progress_runs"`
-	RequiredSecrets    []string `yaml:"required_secrets"`
+	// Cancels queued/in-progress runs for this server_id during daemon startup.
+	// This is safe only when the workflow run-name includes the server marker
+	// used by GitHubClient.ownedWorkflowRun.
+	CancelStaleRunsOnStart bool     `yaml:"cancel_stale_runs_on_start"`
+	RequiredSecrets        []string `yaml:"required_secrets"`
 }
 
 type LimitsConfig struct {

@@ -8,6 +8,7 @@ The GitHub integration handles:
 - repository and workflow preflight;
 - workflow dispatch;
 - queued/in-progress workflow run limits;
+- server-scoped stale run cleanup on startup, when enabled;
 - dispatch cooldown and rate-limit backoff;
 - strict validation of connecting runners by `run_id`.
 
@@ -45,6 +46,7 @@ Request body:
 ```json
 {
   "ref": "main",
+  "return_run_details": true,
   "inputs": {
     "generation": "42",
     "reason": "startup",
@@ -57,12 +59,15 @@ Request body:
 ```
 
 The client treats `200 OK` and `204 No Content` as successful dispatch
-responses.
+responses. Current GitHub REST API documentation allows a `200 OK` response with
+run metadata when run details are requested; older behavior returned `204 No
+Content`.
 
 ## Workflow Example
 
 ```yaml
 name: egress-runner
+run-name: egress-runner ${{ inputs.server_id }} ${{ inputs.runner_id }}
 
 on:
   workflow_dispatch:
@@ -99,14 +104,27 @@ jobs:
         run: |
           cd egressd
           go build -o egressd .
+      - name: Mask runner inputs
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RUNNER_TOKEN: ${{ inputs.runner_token }}
+        run: |
+          echo "::add-mask::$TARGET_URL"
+          echo "::add-mask::$RUNNER_TOKEN"
       - name: Run runner
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RUNNER_TOKEN: ${{ inputs.runner_token }}
+          RUNNER_ID: ${{ inputs.runner_id }}
+          GENERATION: ${{ inputs.generation }}
+          SERVER_ID: ${{ inputs.server_id }}
         run: |
           ./egressd/egressd runner \
-            --target "${{ inputs.target_url }}" \
-            --token "${{ inputs.runner_token }}" \
-            --runner-id "${{ inputs.runner_id }}" \
-            --generation "${{ inputs.generation }}" \
-            --server-id "${{ inputs.server_id }}" \
+            --target "$TARGET_URL" \
+            --token "$RUNNER_TOKEN" \
+            --runner-id "$RUNNER_ID" \
+            --generation "$GENERATION" \
+            --server-id "$SERVER_ID" \
             --repo "${{ github.repository }}" \
             --ref "${{ github.ref_name }}" \
             --workflow "egress-runner.yml" \
@@ -140,6 +158,7 @@ github:
   dispatch_cooldown: "60s"
   max_queued_runs: 3
   max_in_progress_runs: 3
+  cancel_stale_runs_on_start: true
 ```
 
 For strict deployments using a branch ref, pin the expected commit:
@@ -172,6 +191,9 @@ Preflight checks:
 - workflow file contains `workflow_dispatch`;
 - workflow sets `timeout-minutes` below 360;
 - workflow appears to run `egressd runner`;
+- workflows that pass `runner_token` mask token-bearing inputs;
+- `cancel_stale_runs_on_start` deployments use a `run-name` containing
+  `inputs.server_id` and `inputs.runner_id`;
 - names listed in `github.required_secrets` exist, when that policy is used.
 
 Workflow content checks are conservative text checks. Runner identity is
@@ -204,6 +226,17 @@ Dispatch is suppressed when:
 - ready plus connecting runners reach `runner.max_ready_runners`;
 - repository health is stale or degraded.
 
+Queued/in-progress run limits are scoped by workflow `run-name`. The bundled
+workflow names runs as `egress-runner <server_id> <runner_id>`, so a server does
+not count runs belonging to a different `server.id`. If local ready/connecting
+runners are below `runner.min_ready_runners`, recovery dispatch is allowed even
+when stale remote runs still appear in GitHub.
+
+When `github.cancel_stale_runs_on_start: true`, startup preflight is followed by
+best-effort cancellation of queued/in-progress runs whose `run-name` belongs to
+the same `server.id`. This prevents old jobs from retrying with credentials that
+were lost during a server restart.
+
 Rate-limit handling order:
 
 1. Honor `Retry-After`.
@@ -235,6 +268,7 @@ sensitive:
 
 - do not echo workflow inputs;
 - avoid verbose shell tracing;
+- mask token-bearing inputs before runner startup;
 - keep `runner.token_ttl` short;
 - revoke unexpected runners through the admin API.
 

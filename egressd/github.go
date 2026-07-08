@@ -48,6 +48,16 @@ func (e *GitHubHTTPError) Error() string {
 	return fmt.Sprintf("github status=%d message=%s", e.StatusCode, e.Message)
 }
 
+type workflowRun struct {
+	ID           int64     `json:"id"`
+	Status       string    `json:"status"`
+	Conclusion   string    `json:"conclusion"`
+	DisplayTitle string    `json:"display_title"`
+	CreatedAt    time.Time `json:"created_at"`
+	HeadBranch   string    `json:"head_branch"`
+	HeadSHA      string    `json:"head_sha"`
+}
+
 func NewGitHubClient(cfg Config, log *Logger) *GitHubClient {
 	return &GitHubClient{
 		cfg:    cfg,
@@ -120,6 +130,12 @@ func (g *GitHubClient) Preflight(ctx context.Context) error {
 	}
 	if !strings.Contains(content, "egressd runner") {
 		return fmt.Errorf("workflow does not appear to run egressd runner")
+	}
+	if strings.Contains(content, "runner_token") && !strings.Contains(content, "add-mask") {
+		return fmt.Errorf("workflow passes runner_token but does not mask token-bearing inputs")
+	}
+	if g.cfg.GitHub.CancelStaleRunsOnStart && !hasServerScopedRunName(content) {
+		return fmt.Errorf("github.cancel_stale_runs_on_start requires workflow run-name with server_id and runner_id")
 	}
 	if len(g.cfg.GitHub.RequiredSecrets) > 0 {
 		if err := g.checkSecrets(ctx); err != nil {
@@ -248,14 +264,23 @@ func (g *GitHubClient) Dispatch(ctx context.Context, registry *RunnerRegistry, r
 	}
 	g.mu.Unlock()
 
+	localReady := registry.ReadyCount()
+	localConnecting := registry.ConnectingCount()
+	minReady := g.cfg.Runner.MinReadyRunners
+	localRecovery := minReady > 0 && localReady+localConnecting < minReady
+
 	if g.cfg.GitHub.MaxQueuedRuns > 0 {
 		count, err := g.workflowRunCount(ctx, "queued")
 		if err != nil {
 			return err
 		}
 		if count >= g.cfg.GitHub.MaxQueuedRuns {
-			g.log.Debug("runner_dispatch_suppressed", "reason", reason, "cause", "max_queued_runs", "count", count)
-			return nil
+			if localRecovery {
+				g.log.Warn("runner_dispatch_remote_limit_ignored", "reason", reason, "status", "queued", "count", count, "local_ready", localReady, "local_connecting", localConnecting, "min_ready", minReady)
+			} else {
+				g.log.Debug("runner_dispatch_suppressed", "reason", reason, "cause", "max_queued_runs", "count", count)
+				return nil
+			}
 		}
 	}
 	if g.cfg.GitHub.MaxInProgressRuns > 0 {
@@ -264,8 +289,12 @@ func (g *GitHubClient) Dispatch(ctx context.Context, registry *RunnerRegistry, r
 			return err
 		}
 		if count >= g.cfg.GitHub.MaxInProgressRuns {
-			g.log.Debug("runner_dispatch_suppressed", "reason", reason, "cause", "max_in_progress_runs", "count", count)
-			return nil
+			if localRecovery {
+				g.log.Warn("runner_dispatch_remote_limit_ignored", "reason", reason, "status", "in_progress", "count", count, "local_ready", localReady, "local_connecting", localConnecting, "min_ready", minReady)
+			} else {
+				g.log.Debug("runner_dispatch_suppressed", "reason", reason, "cause", "max_in_progress_runs", "count", count)
+				return nil
+			}
 		}
 	}
 
@@ -275,7 +304,8 @@ func (g *GitHubClient) Dispatch(ctx context.Context, registry *RunnerRegistry, r
 		return err
 	}
 	body := map[string]any{
-		"ref": g.cfg.GitHub.Ref,
+		"ref":                g.cfg.GitHub.Ref,
+		"return_run_details": true,
 		"inputs": map[string]string{
 			"generation":   fmt.Sprint(generation),
 			"reason":       reason,
@@ -312,13 +342,25 @@ func (g *GitHubClient) Dispatch(ctx context.Context, registry *RunnerRegistry, r
 		return httpErr
 	}
 	registry.MarkDispatched(runnerID)
+	runID := int64(0)
+	if resp.StatusCode == http.StatusOK {
+		var dispatchResponse struct {
+			WorkflowRunID int64 `json:"workflow_run_id"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&dispatchResponse)
+		runID = dispatchResponse.WorkflowRunID
+	}
 	g.mu.Lock()
 	g.lastDispatch = time.Now()
 	g.backoff = 0
 	g.backoffUntil = time.Time{}
 	g.lastError = ""
 	g.mu.Unlock()
-	g.log.Info("runner_dispatch", "reason", reason, "generation", generation, "runner_id", runnerID)
+	if runID > 0 {
+		g.log.Info("runner_dispatch", "reason", reason, "generation", generation, "runner_id", runnerID, "run_id", runID)
+	} else {
+		g.log.Info("runner_dispatch", "reason", reason, "generation", generation, "runner_id", runnerID)
+	}
 	return nil
 }
 
@@ -327,10 +369,24 @@ func isWorkflowDispatchSuccess(status int) bool {
 }
 
 func (g *GitHubClient) workflowRunCount(ctx context.Context, status string) (int, error) {
-	var response struct {
-		TotalCount int `json:"total_count"`
+	runs, err := g.workflowRuns(ctx, status)
+	if err != nil {
+		return 0, err
 	}
-	endpoint := fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/runs?branch=%s&status=%s&per_page=1",
+	count := 0
+	for _, run := range runs {
+		if g.ownedWorkflowRun(run) {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (g *GitHubClient) workflowRuns(ctx context.Context, status string) ([]workflowRun, error) {
+	var response struct {
+		WorkflowRuns []workflowRun `json:"workflow_runs"`
+	}
+	endpoint := fmt.Sprintf("/repos/%s/%s/actions/workflows/%s/runs?branch=%s&status=%s&per_page=100",
 		pathEscape(g.cfg.GitHub.Owner),
 		pathEscape(g.cfg.GitHub.Repo),
 		pathEscape(g.cfg.GitHub.WorkflowID),
@@ -338,9 +394,59 @@ func (g *GitHubClient) workflowRunCount(ctx context.Context, status string) (int
 		url.QueryEscape(status),
 	)
 	if err := g.getJSON(ctx, endpoint, &response); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return response.TotalCount, nil
+	return response.WorkflowRuns, nil
+}
+
+func (g *GitHubClient) ownedWorkflowRun(run workflowRun) bool {
+	if g.cfg.Server.ID == "" {
+		return true
+	}
+	// The bundled workflow sets run-name to:
+	//   egress-runner <server_id> <runner_id>
+	// Filtering on that marker avoids counting/cancelling runs that belong to a
+	// different egressd server sharing the same repository.
+	return strings.HasPrefix(run.DisplayTitle, "egress-runner "+g.cfg.Server.ID+" ")
+}
+
+func (g *GitHubClient) CancelStaleRuns(ctx context.Context) error {
+	for _, status := range []string{"queued", "in_progress"} {
+		runs, err := g.workflowRuns(ctx, status)
+		if err != nil {
+			return err
+		}
+		for _, run := range runs {
+			if !g.ownedWorkflowRun(run) {
+				continue
+			}
+			if err := g.cancelWorkflowRun(ctx, run.ID); err != nil {
+				return err
+			}
+			g.log.Info("github_run_cancel_requested", "run_id", run.ID, "status", status, "reason", "startup_stale")
+		}
+	}
+	return nil
+}
+
+func (g *GitHubClient) cancelWorkflowRun(ctx context.Context, runID int64) error {
+	if runID <= 0 {
+		return nil
+	}
+	endpoint := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/cancel",
+		pathEscape(g.cfg.GitHub.Owner),
+		pathEscape(g.cfg.GitHub.Repo),
+		runID,
+	)
+	resp, err := g.request(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusConflict {
+		return nil
+	}
+	return githubResponseError(resp)
 }
 
 func (g *GitHubClient) setDispatchBackoff(httpErr *GitHubHTTPError) {
@@ -477,6 +583,13 @@ func workflowTimeout(content string) (int, bool) {
 	var timeout int
 	_, err := fmt.Sscanf(m[1], "%d", &timeout)
 	return timeout, err == nil
+}
+
+func hasServerScopedRunName(content string) bool {
+	return strings.Contains(content, "run-name:") &&
+		strings.Contains(content, "egress-runner") &&
+		strings.Contains(content, "inputs.server_id") &&
+		strings.Contains(content, "inputs.runner_id")
 }
 
 func pathEscape(value string) string {

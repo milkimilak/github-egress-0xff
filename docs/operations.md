@@ -180,6 +180,24 @@ A `LOST` runner can reconnect within `runner.reconnect_grace` if identity and
 session token match. Reconnect keeps the registry record but does not restore
 old stream IDs or UDP associations.
 
+### Server Restart
+
+Runner tokens and session tokens are in-memory. After a server restart, old
+GitHub jobs from the previous daemon process cannot authenticate and should not
+be treated as usable capacity.
+
+For production GitHub dispatch, use the bundled workflow `run-name` and enable:
+
+```yaml
+github:
+  cancel_stale_runs_on_start: true
+```
+
+Startup then cancels queued/in-progress runs whose `run-name` belongs to the
+same `server.id`. If GitHub still reports stale runs while local ready/connecting
+runners are below `runner.min_ready_runners`, recovery dispatch is allowed so
+the daemon does not remain stuck without READY runners.
+
 ### Draining
 
 A runner becomes `DRAINING` when:
@@ -260,7 +278,10 @@ Check:
 - GitHub token permissions;
 - workflow state;
 - dispatch cooldown/backoff;
-- queued and in-progress workflow run counts.
+- queued and in-progress workflow run counts for this `server.id`.
+
+After a reboot, stale old jobs should either be cancelled on startup or ignored
+while local runner count is below `runner.min_ready_runners`.
 
 ### Runner repeatedly reconnects
 

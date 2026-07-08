@@ -66,6 +66,12 @@ func (s *Server) Run(ctx context.Context) error {
 			s.repoCheckedAt.Store(time.Now())
 			s.lastError.Store("")
 			s.log.Info("repo_preflight_ok", "repo", s.cfg.GitHub.Owner+"/"+s.cfg.GitHub.Repo, "workflow", s.cfg.GitHub.WorkflowID, "ref", s.cfg.GitHub.Ref)
+			if s.cfg.GitHub.CancelStaleRunsOnStart {
+				if err := s.github.CancelStaleRuns(ctx); err != nil {
+					s.lastError.Store(err.Error())
+					s.log.Warn("github_stale_run_cleanup_failed", "message", err)
+				}
+			}
 		}
 	}
 
@@ -155,6 +161,16 @@ func (s *Server) handleRunnerWebSocket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		_ = conn.WriteJSONFrame(FrameHELLOERR, 0, HelloErrPayload{Type: "HELLO_ERR", Code: "bad_hello", Message: "invalid HELLO JSON"})
 		_ = conn.Close()
+		return
+	}
+	if s.cfg.GitHub.Enabled && s.registry.Get(hello.RunnerID) == nil {
+		// After a daemon restart, old workflow jobs still retry with runner IDs
+		// whose one-time token hashes existed only in the previous process. Reject
+		// them locally before strict GitHub run validation to avoid wasting API
+		// rate limit on stale jobs that cannot authenticate anyway.
+		_ = conn.WriteJSONFrame(FrameHELLOERR, 0, HelloErrPayload{Type: "HELLO_ERR", Code: "unknown_runner", Message: "runner is not registered"})
+		_ = conn.Close()
+		s.log.Warn("runner_hello_rejected", "runner_id", hello.RunnerID, "code", "unknown_runner", "message", "runner is not registered")
 		return
 	}
 	if s.github != nil && s.cfg.GitHub.StrictRepoCheck {

@@ -67,6 +67,7 @@ github:
   dispatch_backoff_max: "10m"
   max_queued_runs: 3
   max_in_progress_runs: 3
+  cancel_stale_runs_on_start: false
   required_secrets: []
 
 limits:
@@ -218,7 +219,15 @@ admin:
 : Dispatch throttling controls.
 
 `max_queued_runs`, `max_in_progress_runs`
-: Limits used to avoid dispatch storms.
+: Limits used to avoid dispatch storms. Runs are counted only when the workflow
+  `run-name` belongs to this `server.id`, using the bundled
+  `egress-runner <server_id> <runner_id>` naming convention.
+
+`cancel_stale_runs_on_start`
+: Best-effort startup cleanup for queued/in-progress GitHub runs whose
+  `run-name` belongs to this `server.id`. Enable it for single-server
+  production deployments so jobs from a previous daemon process do not keep
+  retrying with credentials that were lost on restart.
 
 `required_secrets`
 : Optional preflight policy for custom workflows. Standard `egressd` runner

@@ -26,6 +26,12 @@ After server restart:
 - active UDP associations are gone;
 - GitHub dispatch can create replacements if configured.
 
+Old GitHub jobs cannot authenticate after the server loses its in-memory token
+state. With the bundled workflow `run-name` and
+`github.cancel_stale_runs_on_start: true`, the server cancels stale jobs for the
+same `server.id` during startup. Recovery dispatch also ignores stale remote run
+limits while local runners are below `runner.min_ready_runners`.
+
 ## Admin API Has No Authentication
 
 The admin API is intended for localhost or a separately protected management
@@ -35,6 +41,7 @@ plane. It exposes status and runner control operations without built-in auth.
 
 Generated runner tokens are one-time and short-lived, but they are passed as
 workflow inputs. Treat workflow inputs as sensitive and avoid printing them.
+The bundled workflow masks token-bearing inputs before runner startup.
 
 ## Repository Preflight Is Conservative
 

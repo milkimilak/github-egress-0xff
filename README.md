@@ -34,6 +34,7 @@ Internet
 - Runner heartbeat, reconnect, draining, expiry, and replacement dispatch.
 - GitHub Actions `workflow_dispatch` integration.
 - Repository/workflow preflight checks before dispatch.
+- Server-scoped stale GitHub run cleanup for restart recovery.
 - Local admin/status API.
 - Safe defaults: localhost SOCKS, destination policy, bounded buffers, token
   redaction, and guardrails for unspecified unauthenticated SOCKS binds.
@@ -133,7 +134,7 @@ export GITHUB_PAT=ghp_xxx
 ```
 
 See [docs/github-actions.md](docs/github-actions.md) for workflow requirements,
-preflight behavior, token handling, and dispatch backoff.
+preflight behavior, token handling, dispatch backoff, and restart recovery.
 
 ## Admin Commands
 

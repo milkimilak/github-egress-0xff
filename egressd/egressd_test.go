@@ -140,6 +140,22 @@ func TestRunnerTokenOneTimeInvalidation(t *testing.T) {
 	}
 }
 
+func TestUnknownGitHubRunnerDoesNotEnterRegistry(t *testing.T) {
+	cfg := testConfig()
+	cfg.GitHub.Enabled = true
+	registry := NewRunnerRegistry(cfg, testLogger())
+	_, code, _ := registry.AcceptHello(testHello("rt-stale"), nil)
+	if code != "unknown_runner" {
+		t.Fatalf("expected unknown_runner, got %q", code)
+	}
+	if got := registry.ConnectingCount(); got != 0 {
+		t.Fatalf("unknown runner polluted connecting slots: %d", got)
+	}
+	if got := len(registry.Snapshots()); got != 0 {
+		t.Fatalf("unknown runner was stored in registry: %d", got)
+	}
+}
+
 func TestDrainingDoesNotReceiveNewStreams(t *testing.T) {
 	cfg := testConfig()
 	registry := NewRunnerRegistry(cfg, testLogger())
@@ -604,6 +620,140 @@ func TestConcurrentDispatchSerializedByCooldown(t *testing.T) {
 	}
 	if got := registry.ConnectingCount(); got != 1 {
 		t.Fatalf("expected one connecting runner, got %d", got)
+	}
+}
+
+func TestDispatchIgnoresRemoteRunLimitDuringLocalRecovery(t *testing.T) {
+	cfg := testConfig()
+	cfg.GitHub.Enabled = true
+	cfg.GitHub.Owner = "usr-null"
+	cfg.GitHub.Repo = "github-egress"
+	cfg.GitHub.WorkflowID = "egress-runner.yml"
+	cfg.GitHub.Ref = "main"
+	cfg.GitHub.DispatchCooldown = Duration{time.Hour}
+	cfg.GitHub.MaxQueuedRuns = 0
+	cfg.GitHub.MaxInProgressRuns = 1
+	cfg.Runner.MinReadyRunners = 1
+	cfg.Server.PublicURL = "wss://example.test/runner"
+
+	registry := NewRunnerRegistry(cfg, testLogger())
+	g := NewGitHubClient(cfg, testLogger())
+	var posts int32
+	g.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch {
+		case req.Method == http.MethodGet && strings.Contains(req.URL.RawQuery, "status=in_progress"):
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"workflow_runs":[
+						{"id":1,"status":"in_progress","display_title":"egress-runner srv-test r-old"}
+					]
+				}`)),
+			}, nil
+		case req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/dispatches"):
+			atomic.AddInt32(&posts, 1)
+			return &http.Response{
+				StatusCode: http.StatusNoContent,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		default:
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"message":"unexpected request"}`)),
+			}, nil
+		}
+	})}
+
+	if err := g.Dispatch(context.Background(), registry, "urgent"); err != nil {
+		t.Fatalf("dispatch failed: %v", err)
+	}
+	if got := atomic.LoadInt32(&posts); got != 1 {
+		t.Fatalf("expected recovery dispatch despite stale remote run, got %d posts", got)
+	}
+	if got := registry.ConnectingCount(); got != 1 {
+		t.Fatalf("expected one local connecting runner, got %d", got)
+	}
+}
+
+func TestWorkflowRunCountFiltersServerRunName(t *testing.T) {
+	cfg := testConfig()
+	cfg.GitHub.Enabled = true
+	cfg.GitHub.Owner = "usr-null"
+	cfg.GitHub.Repo = "github-egress"
+	cfg.GitHub.WorkflowID = "egress-runner.yml"
+	cfg.GitHub.Ref = "main"
+	g := NewGitHubClient(cfg, testLogger())
+	g.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`{
+				"workflow_runs":[
+					{"id":1,"status":"in_progress","display_title":"egress-runner srv-test r-owned"},
+					{"id":2,"status":"in_progress","display_title":"egress-runner srv-other r-foreign"},
+					{"id":3,"status":"in_progress","display_title":"egress-runner"}
+				]
+			}`)),
+		}, nil
+	})}
+	count, err := g.workflowRunCount(context.Background(), "in_progress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("expected only server-owned run to count, got %d", count)
+	}
+}
+
+func TestCancelStaleRunsOnlyCancelsOwnedRuns(t *testing.T) {
+	cfg := testConfig()
+	cfg.GitHub.Enabled = true
+	cfg.GitHub.Owner = "usr-null"
+	cfg.GitHub.Repo = "github-egress"
+	cfg.GitHub.WorkflowID = "egress-runner.yml"
+	cfg.GitHub.Ref = "main"
+	g := NewGitHubClient(cfg, testLogger())
+	var cancelled []string
+	g.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/runs") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"workflow_runs":[
+						{"id":11,"status":"in_progress","display_title":"egress-runner srv-test r-owned"},
+						{"id":22,"status":"in_progress","display_title":"egress-runner srv-other r-foreign"}
+					]
+				}`)),
+			}, nil
+		}
+		if req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/cancel") {
+			cancelled = append(cancelled, req.URL.Path)
+			return &http.Response{
+				StatusCode: http.StatusAccepted,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusNotFound,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"message":"unexpected request"}`)),
+		}, nil
+	})}
+	if err := g.CancelStaleRuns(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(cancelled) != 2 {
+		t.Fatalf("expected owned queued and in_progress runs to be cancelled, got %#v", cancelled)
+	}
+	for _, path := range cancelled {
+		if !strings.Contains(path, "/actions/runs/11/cancel") {
+			t.Fatalf("cancelled unexpected run path %q", path)
+		}
 	}
 }
 

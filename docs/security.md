@@ -123,6 +123,11 @@ The standard runner workflow does not require GitHub repository secrets. The
 runner token is not sourced from GitHub Secrets; it is delivered as
 `workflow_dispatch.inputs.runner_token`.
 
+The bundled workflow masks `runner_token` and `target_url` before the runner
+step. Its `run-name` includes only `server_id` and `runner_id`, which are not
+secrets; this lets the server identify stale runs from the same deployment
+without exposing credentials.
+
 `github.required_secrets` only checks that configured repository secret names
 exist for custom workflows. It is not part of the default token delivery path.
 
@@ -130,6 +135,7 @@ Operational rules:
 
 - do not echo the runner token;
 - avoid `set -x` around runner startup;
+- keep the mask step before any command that could print inputs;
 - keep token TTL short;
 - revoke unexpected runner IDs.
 

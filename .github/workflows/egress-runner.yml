@@ -1,4 +1,5 @@
 name: egress-runner
+run-name: egress-runner ${{ inputs.server_id }} ${{ inputs.runner_id }}
 
 on:
   workflow_dispatch:
@@ -44,6 +45,14 @@ jobs:
         run: |
           cd egressd
           go build -trimpath -o egressd .
+
+      - name: Mask runner inputs
+        env:
+          TARGET_URL: ${{ inputs.target_url }}
+          RUNNER_TOKEN: ${{ inputs.runner_token }}
+        run: |
+          echo "::add-mask::$TARGET_URL"
+          echo "::add-mask::$RUNNER_TOKEN"
 
       - name: Run egressd runner
         env:

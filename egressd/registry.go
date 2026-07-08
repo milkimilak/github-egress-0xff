@@ -190,6 +190,14 @@ func (r *RunnerRegistry) AcceptHello(hello HelloPayload, conn *TunnelConn) (acce
 	r.mu.Lock()
 	rec := r.runners[hello.RunnerID]
 	if rec == nil {
+		if r.cfg.GitHub.Enabled {
+			// GitHub-dispatched runners must have a pre-created pending record
+			// with a one-time token hash. Creating records for unknown HELLOs lets
+			// stale jobs from a previous server process fill CONNECTING slots after
+			// reboot and block fresh dispatch.
+			r.mu.Unlock()
+			return acceptResult{}, "unknown_runner", "runner is not registered"
+		}
 		rec = &RunnerRecord{
 			ID:           hello.RunnerID,
 			Generation:   hello.Generation,
